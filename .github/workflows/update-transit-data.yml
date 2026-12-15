@@ -17,6 +17,10 @@ on:
         description: "API 접속만 확인 (데이터는 받지 않음)"
         type: boolean
         default: false
+      allow_shrink:
+        description: "노선·정류장 수가 지난번보다 10% 넘게 줄어도 올리기 (원인을 확인한 경우만)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -57,7 +61,7 @@ jobs:
         if: ${{ !inputs.smoke_only }}
         run: |
           set +e
-          python tools/build_transit_db.py --cache-dir .cache-ci --out out/transit.db --manifest out/transit-data.json
+          python tools/build_transit_db.py --require-all --cache-dir .cache-ci --out out/transit.db --manifest out/transit-data.json
           code=$?
           set -e
           if [ "$code" = "2" ]; then
@@ -92,6 +96,21 @@ jobs:
           if [ "$new_hash" = "$old_hash" ]; then
             echo "노선 데이터가 지난번과 같아 올리지 않았습니다." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          # API 오류 등으로 일부만 받은 데이터가 배포되지 않도록, 지난번보다 크게 줄었으면 멈춥니다.
+          if [ -f prev/transit-data.json ] && [ "${{ inputs.allow_shrink }}" != "true" ]; then
+            python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          new = json.load(open("out/transit-data.json"))
+          old = json.load(open("prev/transit-data.json"))
+          bad = [k for k in ("routes", "patterns", "stops") if old.get(k) and new.get(k, 0) < old[k] * 0.9]
+          for k in ("routes", "patterns", "stops"):
+              print(f"- {k}: {old.get(k)} → {new.get(k)}")
+          if bad:
+              print(f"**{', '.join(bad)} 수가 지난번보다 10% 넘게 줄어 올리지 않았습니다.** "
+                    "원인을 확인한 뒤 allow_shrink 를 켜고 다시 실행하세요.")
+              sys.exit(1)
+          PY
           fi
           # DB 를 먼저 올리고 버전 정보를 나중에 올려, 앱이 새 버전을 보면 DB 도 이미 있게 합니다.
           gh release upload "$RELEASE_TAG" out/transit.db --clobber

@@ -71,22 +71,30 @@ object TransitDataStore {
             if (!force && now - p.getLong(K_LAST_CHECK, 0) < CHECK_INTERVAL_MS) return@withContext Result.Skipped
             runCatching {
                 val manifest = JSONObject(httpText(BuildConfig.TRANSIT_DATA_URL + "transit-data.json"))
-                p.edit().putLong(K_LAST_CHECK, now).apply()
+                // 확인 시각은 결론이 난 경우(최신, 형식 다름, 내려받기 성공)에만 남깁니다.
+                // 내려받기가 실패하면 다음 실행 때 다시 시도합니다.
+                fun checked() = p.edit().putLong(K_LAST_CHECK, now).apply()
 
                 val version = manifest.getLong("version")
                 val known = maxOf(currentVersion, p.getLong(K_ACTIVE_VERSION, 0), p.getLong(K_PENDING_VERSION, 0))
-                if (version <= known) return@runCatching Result.UpToDate
+                if (version <= known) { checked(); return@runCatching Result.UpToDate }
                 val schema = manifest.optString("schema_hash")
                 if (schema != BuildConfig.TRANSIT_SCHEMA_HASH) {
+                    checked()
                     return@runCatching Result.Failed("데이터 형식이 이 앱 버전과 다릅니다. 앱을 업데이트해 주세요.")
                 }
 
                 val name = "transit-$version.db"
                 val tmp = File(c.cacheDir, "$name.part")
-                download(BuildConfig.TRANSIT_DATA_URL + "transit.db", tmp)
-                if (tmp.length() != manifest.getLong("size")) error("크기가 다릅니다")
-                if (sha256(tmp) != manifest.getString("sha256")) error("해시가 다릅니다")
-                verifyDatabase(tmp, version)
+                try {
+                    download(BuildConfig.TRANSIT_DATA_URL + "transit.db", tmp)
+                    if (tmp.length() != manifest.getLong("size")) error("크기가 다릅니다")
+                    if (sha256(tmp) != manifest.getString("sha256")) error("해시가 다릅니다")
+                    verifyDatabase(tmp, version)
+                } catch (e: Exception) {
+                    tmp.delete()
+                    throw e
+                }
 
                 val target = c.getDatabasePath(name)
                 target.parentFile?.mkdirs()
@@ -97,6 +105,7 @@ object TransitDataStore {
                 p.getString(K_PENDING, null)?.takeIf { it != name && it != p.getString(K_ACTIVE, null) }
                     ?.let { c.deleteDatabase(it) }
                 p.edit().putString(K_PENDING, name).putLong(K_PENDING_VERSION, version).commit()
+                checked()
                 Result.Downloaded(version, manifest.optString("built_at"))
             }.getOrElse { Result.Failed(it.message ?: it.javaClass.simpleName) }
         }

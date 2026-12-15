@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 
 /** 출발 전에 확인할 권한·기기 설정 하나. */
 data class Check(
@@ -41,7 +42,7 @@ object Checks {
         val lm = c.getSystemService(LocationManager::class.java)
         list += Check(
             "기기 위치 켜기", "설정에서 위치(GPS)가 꺼져 있으면 추적할 수 없습니다.",
-            lm.isLocationEnabled, true, Fix.OpenSettings(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)),
+            LocationManagerCompat.isLocationEnabled(lm), true, Fix.OpenSettings(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)),
         )
         if (Build.VERSION.SDK_INT >= 33) {
             list += Check(

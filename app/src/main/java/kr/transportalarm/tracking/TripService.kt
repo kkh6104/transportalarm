@@ -36,6 +36,7 @@ class TripService : LifecycleService() {
     private var realtime: RealtimeSource? = null
     private var lastGoodFix: Location? = null
     private var alarmFired = false
+    private var savedProgress: TripStore.Progress? = null
     private var watchdog: Job? = null
 
     private val callback = object : LocationCallback() {
@@ -64,9 +65,11 @@ class TripService : LifecycleService() {
     @SuppressLint("MissingPermission") // 탑승 시작 전에 권한을 확인합니다.
     private fun begin(p: TripPlan) {
         plan = p
-        tracker = ProgressTracker(p.stops, 0)
+        val saved = TripStore.loadProgress(this, p)
+        tracker = ProgressTracker(p.stops, saved?.lastPassed ?: 0)
         realtime = RealtimeSource.forPlan(p)
-        alarmFired = false
+        alarmFired = saved?.alarmFired ?: false
+        savedProgress = saved
         lastGoodFix = null
         publish(Signal.LOST)
 
@@ -131,13 +134,22 @@ class TripService : LifecycleService() {
         )
         if (!alarmFired && status.remaining <= p.alarm.stopsBefore) {
             alarmFired = true
+            saveProgress(p, t.lastPassed)
             status = status.copy(alarmFired = true, alarmRinging = true)
             TripStore.set(status)
             fireAlarm(status)
         } else {
+            saveProgress(p, t.lastPassed)
             TripStore.set(status)
         }
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_TRIP, Notifications.trip(this, status))
+    }
+
+    private fun saveProgress(p: TripPlan, lastPassed: Int) {
+        val now = TripStore.Progress(lastPassed, alarmFired)
+        if (now == savedProgress) return
+        TripStore.saveProgress(this, p, now)
+        savedProgress = now
     }
 
     private fun fireAlarm(status: TripStatus) {

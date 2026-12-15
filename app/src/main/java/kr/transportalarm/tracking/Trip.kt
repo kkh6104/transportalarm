@@ -87,8 +87,28 @@ object TripStore {
     fun savePlan(context: Context, plan: TripPlan?) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().apply {
             if (plan == null) remove("plan") else putString("plan", plan.toJson())
+            remove("progress")
         }.apply()
     }
+
+    /** 진행 위치와 알람 발동 여부. 서비스가 다시 시작돼도 처음부터 세거나 알람을 다시 울리지 않게 합니다. */
+    data class Progress(val lastPassed: Int, val alarmFired: Boolean)
+
+    fun saveProgress(context: Context, plan: TripPlan, progress: Progress) {
+        val json = JSONObject().put("startedAt", plan.startedAt)
+            .put("lastPassed", progress.lastPassed).put("alarmFired", progress.alarmFired)
+        // 알람 발동 직후 프로세스가 죽어도 남도록 바로 기록합니다.
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("progress", json.toString()).commit()
+    }
+
+    fun loadProgress(context: Context, plan: TripPlan): Progress? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("progress", null)?.let {
+            runCatching {
+                val o = JSONObject(it)
+                if (o.getLong("startedAt") != plan.startedAt) null
+                else Progress(o.getInt("lastPassed").coerceIn(0, plan.stops.size - 1), o.getBoolean("alarmFired"))
+            }.getOrNull()
+        }
 
     fun loadPlan(context: Context): TripPlan? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("plan", null)

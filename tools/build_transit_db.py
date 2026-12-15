@@ -493,6 +493,8 @@ def main():
     ap.add_argument("--out", help="만들 DB 경로 (기본 app/src/main/assets/databases/transit.db)")
     ap.add_argument("--manifest", help="버전 정보 JSON 을 쓸 경로")
     ap.add_argument("--smoke", action="store_true", help="API 마다 한 번만 호출해 접속·키를 확인")
+    ap.add_argument("--require-all", action="store_true",
+                    help="버스와 지하철을 모두 받지 못하면 DB 를 만들지 않고 실패 (배포용)")
     a = ap.parse_args()
 
     global CACHE, OUT, REFRESH_SECONDS
@@ -503,6 +505,11 @@ def main():
     REFRESH_SECONDS = a.refresh_days * 86400
     if a.smoke:
         sys.exit(smoke(a.data_go_kr_key, a.seoul_key))
+
+    if a.require_all and (a.skip_bus or a.skip_subway):
+        sys.exit("--require-all 은 --skip-bus, --skip-subway 와 함께 쓸 수 없습니다.")
+    if a.require_all and not (a.data_go_kr_key and a.seoul_key):
+        sys.exit("--require-all: DATA_GO_KR_KEY 와 SEOUL_DATA_KEY 가 모두 있어야 합니다.")
 
     calls = {"left": a.max_calls}
     routes, patterns, sources = [], [], []
@@ -524,6 +531,11 @@ def main():
         sys.exit(2)
     if not routes:
         sys.exit("받은 노선이 없습니다.")
+    if a.require_all:
+        kinds = {r[1] for r in routes}
+        missing = [k for k in ("BUS", "SUBWAY") if k not in kinds]
+        if missing:
+            sys.exit(f"--require-all: {', '.join(missing)} 노선이 비어 있어 DB 를 만들지 않습니다.")
     check_gaps(patterns)
     write_db(routes, patterns, "; ".join(sources), a.manifest)
 
