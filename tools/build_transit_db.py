@@ -175,7 +175,8 @@ def collect_bus(key, calls):
         for part in parts:
             if len(part) < 2:
                 continue
-            label = part[0]["dir"] or part[-1]["name"]
+            # 첫 정류소가 회차 정류소면 아직 이전 방향값을 갖고 있어 두 번째 정류소 값을 씁니다.
+            label = part[1]["dir"] or part[-1]["name"]
             out_patterns.append((rid, f"{label} 방면", 0, part))
     return out_routes, out_patterns
 
