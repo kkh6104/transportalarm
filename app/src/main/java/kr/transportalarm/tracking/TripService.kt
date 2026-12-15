@@ -25,6 +25,7 @@ import kr.transportalarm.alarm.Notifications
 import kr.transportalarm.realtime.RealtimeContext
 import kr.transportalarm.realtime.RealtimeSource
 import kr.transportalarm.realtime.SubwayRealtime
+import kr.transportalarm.realtime.pollForProgress
 
 /**
  * 탑승 중에만 도는 포그라운드 서비스. 화면이 꺼져도 위치를 받아 남은 정거장을 갱신하고,
@@ -120,7 +121,7 @@ class TripService : LifecycleService() {
         val age = (now - (fix?.time ?: progress.lastFixAt ?: p.startedAt)).coerceAtLeast(0)
         return RealtimeContext(
             t.lastPassed, fix != null && age < STALE_MS, age, fix?.latitude, fix?.longitude,
-            sinceVehicleMs = progress.vehicleAt?.let { (now - it).coerceIn(0, age) } ?: 0L,
+            sinceVehicleMs = progress.vehicleElapsedMs(now),
         )
     }
 
@@ -134,13 +135,14 @@ class TripService : LifecycleService() {
             System.currentTimeMillis() - lastVehicleAt in 0L until CONFIRMED_POLL_MS) return
 
         // HTTP 요청 중에도 GPS가 갱신되므로 응답 처리 시점의 위치로 차량을 대조합니다.
-        val idx = rt?.poll { realtimeContext(t, p) }
+        val observation = rt.pollForProgress { realtimeContext(t, p) }
+        val idx = observation.advanceTo
         if (t !== tracker || p !== plan) return
-        val current = realtimeContext(t, p)
+        val current = observation.context
         if (rt != null) {
             val observedAt = when {
                 rt.vehicle == null -> null
-                idx != null || rt.vehicle != progress.vehicle -> System.currentTimeMillis()
+                observation.index != null || rt.vehicle != progress.vehicle -> System.currentTimeMillis()
                 else -> progress.vehicleAt
             }
             progress = progress.copy(vehicle = rt.vehicle, vehicleAt = observedAt, updn = (rt as? SubwayRealtime)?.learnedUpdn)

@@ -142,4 +142,29 @@ class SubwayRealtimeTest {
         assertNull(rt.select(mapOf("A" to back("다")), blind(1)))
         assertNull(rt.vehicle)
     }
+
+    @Test fun directionChangeNeedsTwoConsistentObservationsAndClearsOldMatches() {
+        val rt = SubwayRealtime(plan(), "")
+        rt.select(mapOf("A" to fwd("가")), gps(0))
+        rt.select(mapOf("A" to fwd("나")), gps(1))
+        assertEquals("A", rt.vehicle)
+        val corrected = mapOf("B" to Train("다", "0", "타"))
+        assertNull(rt.select(corrected, gps(2)))
+        assertEquals("1", rt.learnedUpdn)
+        assertEquals("A", rt.vehicle)
+        rt.select(corrected, gps(2))
+        assertEquals("0", rt.learnedUpdn)
+        assertNull(rt.vehicle)
+        rt.select(mapOf("B" to Train("라", "0", "타")), gps(3))
+        assertEquals("B", rt.vehicle)
+    }
+
+    @Test fun recentGpsDoesNotShortenVehicleObservationGap() {
+        val rt = SubwayRealtime(plan(), "")
+        rt.select(mapOf("A" to fwd("가")), gps(0))
+        rt.select(mapOf("A" to fwd("나")), gps(1))
+        val progress = kr.transportalarm.tracking.TripProgress(2, vehicleAt = 10_000L, lastFixAt = 70_000L)
+        val ctx = blind(2, 2.0).copy(sinceVehicleMs = progress.vehicleElapsedMs(190_000L))
+        assertEquals(5, rt.select(mapOf("A" to fwd("바")), ctx))
+    }
 }

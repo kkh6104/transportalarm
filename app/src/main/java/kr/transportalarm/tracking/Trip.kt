@@ -151,6 +151,9 @@ data class TripProgress(
     val updn: String? = null,
     val lastFixAt: Long? = null,
 ) {
+    // GPS 갱신과 차량 API의 관측 시각은 독립적입니다.
+    fun vehicleElapsedMs(now: Long): Long = vehicleAt?.let { (now - it).coerceAtLeast(0) } ?: 0L
+
     /** 새 발동과 복원을 한 번의 결정으로 처리합니다. */
     fun playbackMs(restoring: Boolean, due: Boolean, now: Long, durationMs: Long): Long? = when {
         !alarmFired && due -> durationMs

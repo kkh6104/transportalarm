@@ -1,5 +1,6 @@
 package kr.transportalarm.tracking
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -34,5 +35,24 @@ class TripProgressTest {
         assertNull(ringing.playbackMs(false, true, 2000, minute))
         assertEquals(59_000L, ringing.playbackMs(true, true, 2000, minute))
         assertNull(ringing.copy(alarmDone = true).playbackMs(true, true, 2000, minute))
+    }
+
+    @Test fun legacyLoopDirectionIsCorrectedExactlyOnce() {
+        val plan = TripPlan("SUBWAY_2호선", "SUBWAY", "2호선", "외선순환",
+            listOf(TripStop("시청", 37.5, 127.0, 0), TripStop("을지로입구", 37.5, 127.1, 0)),
+            1, AlarmConfig())
+        val legacy = JSONObject(plan.toJson())
+        legacy.remove("line2DirectionFixed")
+        val restored = TripPlan.fromJson(legacy.toString())
+        assertEquals("내선순환", restored.direction)
+        assertEquals(restored, TripPlan.fromJson(restored.toJson()))
+    }
+
+    @Test fun stoppedAlarmStaysSilentAfterAnotherRestart() {
+        val active = TripProgress(0, alarmFired = true, alarmStartedAt = 1000)
+        assertEquals(58_000L, active.playbackMs(true, true, 3000, minute))
+        val stopped = active.copy(alarmDone = true)
+        assertNull(stopped.playbackMs(true, true, 4000, minute))
+        assertNull(stopped.playbackMs(false, true, 5000, minute))
     }
 }
