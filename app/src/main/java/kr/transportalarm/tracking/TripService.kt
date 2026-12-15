@@ -76,7 +76,7 @@ class TripService : LifecycleService() {
     private fun begin(p: TripPlan, alarmStopped: Boolean = false) {
         plan = p
         val saved = TripStore.loadProgress(this, p)
-        progress = (saved ?: TripProgress(0)).let { if (alarmStopped && it.alarmFired) it.copy(alarmDone = true) else it }
+        progress = saved ?: TripProgress(0)
         savedProgress = saved
         tracker = ProgressTracker(p.stops, progress.lastPassed)
         realtime = RealtimeSource.forPlan(p)?.also {
@@ -84,10 +84,12 @@ class TripService : LifecycleService() {
             if (it is SubwayRealtime) it.learnedUpdn = progress.updn
         }
         lastGoodFix = null
+        log.beginTrip()
         log.record(if (saved == null) "탑승 시작" else "서비스 복원",
             "${p.routeName} ${p.direction} · ${p.stops.first().name} → ${p.destination.name} · " +
                 "${p.alarm.stopsBefore}정거장 전 ${p.alarm.mode.label} ${p.alarm.durationMin}분 · " +
                 "차량 ${progress.vehicle ?: "미확정"} · 실시간 ${if (realtime == null) "꺼짐" else "켜짐"}")
+        if (alarmStopped) markUserStop()
         publish(Signal.LOST, restoring = true)
 
         val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000)
@@ -108,18 +110,17 @@ class TripService : LifecycleService() {
 
     private fun onLocation(loc: Location) {
         val t = tracker ?: return
-        val accuracy = "±${loc.accuracy.toInt()}m"
         if (loc.accuracy > WEAK_ACCURACY_M) {
-            log.record("GPS", "$accuracy · 정확도 부족")
+            log.recordGps("정확도 부족", loc.accuracy)
             publish(Signal.WEAK)
             return
         }
         if (t.update(loc.latitude, loc.longitude, loc.accuracy) == ProgressTracker.Match.ON_ROUTE) {
-            log.record("GPS", "$accuracy · 노선 일치")
+            log.recordGps("노선 일치", loc.accuracy)
             lastGoodFix = loc
             publish(Signal.GOOD)
         } else {
-            log.record("GPS", "$accuracy · 노선 이탈")
+            log.recordGps("노선 이탈", loc.accuracy)
             publish(Signal.WEAK)
         }
     }
@@ -250,11 +251,15 @@ class TripService : LifecycleService() {
         saveProgress()
     }
 
-    private fun stopAlarm() {
+    private fun markUserStop() {
         if (progress.alarmFired && !progress.alarmDone) {
             log.record("알람 종료", "사용자 정지")
             markAlarmDone()
         }
+    }
+
+    private fun stopAlarm() {
+        markUserStop()
         AlarmPlayer.stop()
         getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
         TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }

@@ -33,11 +33,29 @@ internal class LogFiles(directory: File, private val limit: Int = 128 * 1024) {
     }
 }
 
+/** 정확도 수치만 달라진 경우 같은 판정으로 취급합니다. */
+internal class GpsLogFilter {
+    private var lastResult: String? = null
+    private var lastAt = 0L
+
+    fun shouldRecord(result: String, nowMs: Long): Boolean {
+        if (result == lastResult && nowMs - lastAt < 30_000L) return false
+        lastResult = result
+        lastAt = nowMs
+        return true
+    }
+
+    fun reset() {
+        lastResult = null
+    }
+}
+
 internal class TripLog private constructor(context: Context) {
     private val prefs = context.getSharedPreferences("diagnostics", Context.MODE_PRIVATE)
     private val files = LogFiles(context.filesDir)
     private val worker = Executors.newSingleThreadExecutor()
     private val dispatcher = worker.asCoroutineDispatcher()
+    private val gps = GpsLogFilter()
     private val active = MutableStateFlow(prefs.getBoolean("enabled", false))
     private val recent = MutableStateFlow<List<String>>(emptyList())
     private val failed = MutableStateFlow(false)
@@ -58,6 +76,7 @@ internal class TripLog private constructor(context: Context) {
     fun setEnabled(value: Boolean) {
         if (active.value == value) return
         prefs.edit().putBoolean("enabled", value).apply()
+        gps.reset()
         active.value = value
         if (value) {
             val status = TripStore.status.value
@@ -65,6 +84,13 @@ internal class TripLog private constructor(context: Context) {
                 "${it.plan.routeName} ${it.plan.direction} · ${it.lastStop.name} → ${it.plan.destination.name} · ${it.remaining}정거장 남음"
             } ?: "탑승 대기")
         }
+    }
+
+    fun beginTrip() = gps.reset()
+
+    fun recordGps(result: String, accuracyM: Float) {
+        if (!active.value || !gps.shouldRecord(result, android.os.SystemClock.elapsedRealtime())) return
+        record("GPS", "±${accuracyM.toInt()}m · $result")
     }
 
     fun record(event: String, detail: String) {
@@ -77,9 +103,12 @@ internal class TripLog private constructor(context: Context) {
         }
     }
 
-    fun clear() = enqueue {
-        files.clear()
-        recent.value = emptyList()
+    fun clear() {
+        gps.reset()
+        enqueue {
+            files.clear()
+            recent.value = emptyList()
+        }
     }
 
     // 내보내는 동안에도 추적 로그를 쓸 수 있도록 스냅샷만 넘깁니다.
