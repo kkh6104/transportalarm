@@ -6,14 +6,15 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
-// API 키는 커밋하지 않는 local.properties 에 둡니다.
-//   DATA_GO_KR_KEY=공공데이터포털 인증키(버스 위치)
-//   SEOUL_DATA_KEY=서울 열린데이터광장 인증키(지하철 실시간)
+// 앱에는 API 키를 넣지 않습니다. 실시간 운행 정보는 Cloudflare Worker 프록시(worker/)를 거쳐 부릅니다.
+// 프록시 주소는 local.properties 에 둡니다(없으면 실시간 보완 기능만 꺼짐).
+//   REALTIME_PROXY_URL=https://transportalarm-proxy.<계정>.workers.dev
+// local.properties 의 DATA_GO_KR_KEY / SEOUL_DATA_KEY 는 tools/build_transit_db.py 만 씁니다.
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-fun key(name: String) = (localProps.getProperty(name) ?: "").replace("\"", "")
+fun prop(name: String) = (localProps.getProperty(name) ?: "").replace("\"", "").trim()
 
 // 앱이 받아들일 노선 DB 의 표 구조 해시. Room 이 만든 스키마 파일에서 읽습니다.
 val transitSchemaHash: String = rootProject.file("app/schemas/kr.transportalarm.data.TransitDatabase/1.json")
@@ -34,8 +35,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        buildConfigField("String", "DATA_GO_KR_KEY", "\"${key("DATA_GO_KR_KEY")}\"")
-        buildConfigField("String", "SEOUL_DATA_KEY", "\"${key("SEOUL_DATA_KEY")}\"")
+        buildConfigField("String", "REALTIME_PROXY_URL", "\"${prop("REALTIME_PROXY_URL")}\"")
         // 매월 GitHub Actions 가 올리는 노선 데이터 위치(.github/workflows/update-transit-data.yml)
         buildConfigField(
             "String", "TRANSIT_DATA_URL",

@@ -1,8 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 서울시 실시간 API 가 http 로만 제공되어 해당 도메인만 평문 통신을 허용합니다. -->
+<!-- 앱은 https 로만 통신합니다(실시간 정보는 Cloudflare Worker 프록시, 노선 데이터는 GitHub Releases). -->
 <network-security-config>
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">ws.bus.go.kr</domain>
-        <domain includeSubdomains="false">swopenapi.seoul.go.kr</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
 </network-security-config>
