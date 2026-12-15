@@ -1,0 +1,25 @@
+# Gradle / build
+.gradle/
+build/
+.kotlin/
+captures/
+*.apk
+*.aab
+
+# 로컬 설정 (API 키, SDK 경로) - 절대 커밋하지 않음
+local.properties
+*.keystore
+*.jks
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# 노선 데이터 (tools/build_transit_db.py 로 생성)
+app/src/main/assets/databases/transit.db
+app/src/main/assets/databases/*.tmp
+tools/.cache/
+tools/out/
+__pycache__/

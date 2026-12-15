@@ -1,0 +1,175 @@
+package kr.transportalarm.ui
+
+import android.annotation.SuppressLint
+import android.app.Application
+import android.location.Location
+import android.os.Looper
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kr.transportalarm.data.PatternWithRoute
+import kr.transportalarm.data.TransitDatabase
+import kr.transportalarm.tracking.AlarmConfig
+import kr.transportalarm.tracking.AlarmPrefs
+import kr.transportalarm.tracking.CandidateFinder
+import kr.transportalarm.tracking.Geo
+import kr.transportalarm.tracking.RouteCandidate
+import kr.transportalarm.tracking.TripPlan
+import kr.transportalarm.tracking.TripService
+import kr.transportalarm.tracking.TripStop
+
+data class StartState(
+    val hasData: Boolean = true,
+    val dataInfo: String = "",
+    val location: Location? = null,
+    val heading: Double? = null,
+    val candidates: List<RouteCandidate> = emptyList(),
+    val searching: Boolean = false,
+    val query: String = "",
+    val searchResults: List<PatternWithRoute> = emptyList(),
+)
+
+data class SetupState(
+    val pattern: PatternWithRoute,
+    /** 탑승 정류장부터 시작하는 정류장 목록 */
+    val stops: List<TripStop>,
+    val destIndex: Int? = null,
+    val alarm: AlarmConfig,
+)
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    private val hasData = TransitDatabase.hasBundledData(app)
+    private val dao by lazy { TransitDatabase.get(app).dao() }
+    private val fused = LocationServices.getFusedLocationProviderClient(app)
+
+    private val _start = MutableStateFlow(StartState(hasData = hasData))
+    val start = _start.asStateFlow()
+
+    private val _setup = MutableStateFlow<SetupState?>(null)
+    val setup = _setup.asStateFlow()
+
+    private var prevFix: Location? = null
+    private var refreshJob: Job? = null
+
+    init {
+        if (hasData) viewModelScope.launch {
+            val routes = runCatching { dao.routeCount() }.getOrDefault(0)
+            val built = runCatching { dao.meta("built_at") }.getOrNull() ?: "?"
+            _start.update { it.copy(dataInfo = "노선 ${routes}개 · 데이터 기준 $built") }
+        }
+    }
+
+    private val callback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            result.lastLocation?.let(::onFix)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startLocating() {
+        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3_000).setMinUpdateIntervalMillis(1_000).build()
+        fused.requestLocationUpdates(req, callback, Looper.getMainLooper())
+    }
+
+    fun stopLocating() = fused.removeLocationUpdates(callback)
+
+    private fun onFix(loc: Location) {
+        // 이동 방향: 기기가 주는 bearing(움직일 때) 또는 직전 위치와의 방위
+        val heading = when {
+            loc.hasBearing() && loc.hasSpeed() && loc.speed > 1.5f -> loc.bearing.toDouble()
+            else -> prevFix?.let { p ->
+                if (Geo.distanceM(p.latitude, p.longitude, loc.latitude, loc.longitude) > 25)
+                    Geo.bearing(p.latitude, p.longitude, loc.latitude, loc.longitude) else null
+            } ?: _start.value.heading
+        }
+        if (prevFix == null || Geo.distanceM(prevFix!!.latitude, prevFix!!.longitude, loc.latitude, loc.longitude) > 25) prevFix = loc
+        _start.update { it.copy(location = loc, heading = heading) }
+        refreshCandidates()
+    }
+
+    private fun refreshCandidates() {
+        if (!hasData || refreshJob?.isActive == true) return
+        val s = _start.value
+        val loc = s.location ?: return
+        refreshJob = viewModelScope.launch {
+            val list = runCatching { CandidateFinder(dao).find(loc.latitude, loc.longitude, s.heading) }.getOrDefault(emptyList())
+            _start.update { it.copy(candidates = list) }
+            delay(4_000) // 너무 자주 다시 계산하지 않음
+        }
+    }
+
+    fun setSearching(on: Boolean) = _start.update { it.copy(searching = on, query = "", searchResults = emptyList()) }
+
+    fun search(q: String) {
+        _start.update { it.copy(query = q) }
+        if (!hasData || q.isBlank()) { _start.update { it.copy(searchResults = emptyList()) }; return }
+        viewModelScope.launch {
+            val r = runCatching { dao.searchPatterns(q.trim()) }.getOrDefault(emptyList())
+            if (_start.value.query == q) _start.update { it.copy(searchResults = r) }
+        }
+    }
+
+    /** 후보에서 고른 경우: 가장 가까운 정류장을 탑승 정류장으로 */
+    fun choose(c: RouteCandidate) = openSetup(c.pattern, c.boardSeq)
+
+    /** 검색으로 고른 경우: 현재 위치와 가장 가까운 정류장을 탑승 정류장으로(위치가 없으면 첫 정류장) */
+    fun choose(p: PatternWithRoute) = openSetup(p, null)
+
+    private fun openSetup(p: PatternWithRoute, boardSeq: Int?) = viewModelScope.launch {
+        val all = dao.stops(p.patternId)
+        if (all.isEmpty()) return@launch
+        val loc = _start.value.location
+        val boardIdx = when {
+            boardSeq != null -> all.indexOfFirst { it.seq == boardSeq }
+            loc != null -> all.indices.minBy { Geo.distanceM(loc.latitude, loc.longitude, all[it].lat, all[it].lng) }
+            else -> 0
+        }.coerceAtLeast(0)
+        val ordered = if (p.circular == 1) all.drop(boardIdx) + all.take(boardIdx + 1) else all.drop(boardIdx)
+        _setup.value = SetupState(
+            pattern = p,
+            stops = ordered.map { TripStop(it.name, it.lat, it.lng, it.srcSeq) },
+            alarm = AlarmPrefs.load(getApplication()),
+        )
+    }
+
+    fun closeSetup() { _setup.value = null }
+
+    fun setDest(i: Int) = _setup.update { it?.copy(destIndex = i) }
+    fun setAlarm(c: AlarmConfig) = _setup.update { it?.copy(alarm = c) }
+
+    fun startTrip(): Boolean {
+        val s = _setup.value ?: return false
+        val dest = s.destIndex ?: return false
+        AlarmPrefs.save(getApplication(), s.alarm)
+        TripService.start(
+            getApplication(),
+            TripPlan(
+                routeId = s.pattern.routeId,
+                routeType = s.pattern.type,
+                routeName = s.pattern.routeName,
+                direction = s.pattern.direction,
+                stops = s.stops,
+                destIndex = dest,
+                alarm = s.alarm,
+            ),
+        )
+        _setup.value = null
+        stopLocating()
+        return true
+    }
+
+    override fun onCleared() {
+        stopLocating()
+        super.onCleared()
+    }
+}
