@@ -179,13 +179,84 @@ def seoul_rows(key, service, calls, extra=""):
         start = end + 1
 
 
+# 역사마스터의 ROUTE 이름 → 노선별 지하철역 정보의 LINE_NUM 이름
+LINE_ALIASES = {
+    "경부선": "1호선", "경인선": "1호선", "경원선": "1호선", "장항선": "1호선",
+    "일산선": "3호선", "과천선": "4호선", "안산선": "4호선", "진접선": "4호선",
+    "별내선": "8호선", "경의중앙선": "경의선", "중앙선": "경의선",
+    "분당선": "수인분당선", "수인선": "수인분당선",
+    "신분당선(연장)": "신분당선", "신분당선(연장2)": "신분당선",
+    "공항철도1호선": "공항철도", "수도권 광역급행철도": "GTX-A", "김포골드라인": "김포도시철도",
+    "에버라인선": "용인경전철", "우이신설선": "우이신설경전철", "의정부선": "의정부경전철",
+    "인천1호선": "인천선",
+}
+
+# 노선별 지하철역 정보의 역명 → 역사마스터의 역명 (개명 등으로 이름이 다른 역)
+NAME_ALIASES = {
+    "자양": "뚝섬유원지", "평택지제": "지제", "운정중앙": "운정", "한국항공대": "화전",
+    "용인중앙시장": "운동장.송담대", "서해구청": "서구청",
+}
+
+# 지선이 갈라지는 역: (호선, 지선의 첫 역) → 분기역. 없으면 가장 가까운 역을 씁니다.
+JUNCTIONS = {
+    ("1호선", "청산"): "소요산",
+    ("1호선", "가산디지털단지"): "구로",   # 경부선(P코드) 쪽은 구로에서 갈라짐
+    ("1호선", "광명"): "금천구청",
+    ("1호선", "서동탄"): "병점",
+    ("2호선", "용답"): "성수",
+    ("2호선", "도림천"): "신도림",
+    ("경의선", "신촌"): "가좌",
+}
+
+# 본선에서 지선으로 바로 이어 달리는 열차가 있는 지선: (호선, 지선의 첫 역).
+# 이 지선은 본선+지선을 한 경로로 묶은 "직통" 경로도 만듭니다(탄 역과 내릴 역이 한 경로에 있어야 하므로).
+THROUGH = {
+    ("1호선", "가산디지털단지"),  # 소요산…구로…신창
+    ("1호선", "서동탄"),          # 소요산…구로…병점…서동탄
+    ("1호선", "청산"),            # 인천…소요산…연천
+}
+
+# FR_CODE 순서가 실제 운행 순서와 다른 노선의 본선 역 순서
+LINE_ORDER = {
+    "경의선": "임진강 운천 문산 파주 월롱 금촌 금릉 운정 야당 탄현 일산 풍산 백마 곡산 대곡 능곡 행신 강매 "
+             "한국항공대 수색 디지털미디어시티 가좌 홍대입구 서강대 공덕 효창공원앞 용산 이촌 서빙고 한남 옥수 "
+             "응봉 왕십리 청량리 회기 중랑 상봉 망우 양원 구리 도농 양정 덕소 도심 팔당 운길산 양수 신원 국수 "
+             "아신 오빈 양평 원덕 용문 지평".split(),
+    "공항철도": "서울역 공덕 홍대입구 디지털미디어시티 마곡나루 김포공항 계양 검암 청라국제도시 영종 운서 "
+               "공항화물청사 인천공항1터미널 인천공항2터미널".split(),
+}
+
+
 def norm_station(name):
-    return re.sub(r"\(.*?\)", "", name).replace(" ", "").removesuffix("역")
+    return re.sub(r"\(.*?\)", "", name).replace(" ", "").replace(".", "").replace("·", "").removesuffix("역")
 
 
 def norm_line(line):
-    m = re.match(r"0*(\d+)호선", line.strip())
-    return f"{m.group(1)}호선" if m else line.strip()
+    line = line.strip()
+    m = re.match(r"0*(\d+)호선", line)
+    return f"{m.group(1)}호선" if m else LINE_ALIASES.get(line, line)
+
+
+def dist_km(a, b):
+    import math
+    dy = (a["lat"] - b["lat"]) * 111.0
+    dx = (a["lng"] - b["lng"]) * 111.0 * math.cos(math.radians(a["lat"]))
+    return math.hypot(dx, dy)
+
+
+def check_gaps(patterns, limit_km=8.0):
+    """이웃한 두 역 사이가 limit_km 보다 먼 경로를 출력합니다(순서가 꼬인 경로 찾기용)."""
+    bad = []
+    for rid, direction, _, stops in patterns:
+        for a, b in zip(stops, stops[1:]):
+            d = dist_km(a, b)
+            if d > limit_km:
+                bad.append(f"  {rid} [{direction}] {a['name']} → {b['name']} {d:.1f}km")
+    if bad:
+        print(f"역 간격이 {limit_km:g}km 넘는 곳 {len(bad)}개:")
+        print("\n".join(bad[:40]) + ("\n  …" if len(bad) > 40 else ""))
+    else:
+        print(f"역 간격 검사: {limit_km:g}km 넘는 곳 없음")
 
 
 def code_key(code):
@@ -218,10 +289,11 @@ def collect_subway(key, calls, coords_csv=None):
     missing = []
     for s in stations:
         line = norm_line(s["LINE_NUM"])
-        c = coords.get((norm_station(s["STATION_NM"]), line))
+        nm = norm_station(NAME_ALIASES.get(s["STATION_NM"], s["STATION_NM"]))
+        c = coords.get((nm, line))
         if c is None:
             # 같은 역명의 다른 호선 좌표라도 씁니다(환승역은 위치가 거의 같음).
-            c = next((v for (n, _), v in coords.items() if n == norm_station(s["STATION_NM"])), None)
+            c = next((v for (n, _), v in coords.items() if n == nm), None)
         if c is None:
             missing.append(f"{line} {s['STATION_NM']}")
             continue
@@ -242,6 +314,12 @@ def collect_subway(key, calls, coords_csv=None):
             groups.setdefault(gkey, []).append(s)
         main_key = max(groups, key=lambda g: len(groups[g]))
         main = sorted(groups.pop(main_key), key=lambda s: code_key(s["code"]))
+        if line in LINE_ORDER:
+            pos = {n: i for i, n in enumerate(LINE_ORDER[line])}
+            extra = [s["name"] for s in main if s["name"] not in pos]
+            if extra:
+                print(f"{line}: 순서표에 없는 역 {extra} (끝에 붙임)")
+            main.sort(key=lambda s: pos.get(s["name"], len(pos)))
         circular = line == "2호선"
         out_routes.append((rid, "SUBWAY", line, "지하철 · 서울교통공사"))
         if circular:
@@ -250,15 +328,55 @@ def collect_subway(key, calls, coords_csv=None):
         else:
             out_patterns.append((rid, f"{main[-1]['name']} 방면", 0, main))
             out_patterns.append((rid, f"{main[0]['name']} 방면", 0, main[::-1]))
-        # 지선: 가장 가까운 본선 역에 이어 붙입니다.
+        # 지선: JUNCTIONS 에 적힌 분기역(없으면 가장 가까운 본선 역)에 이어 붙입니다.
+        branches = []
         for g in groups.values():
             br = sorted(g, key=lambda s: code_key(s["code"]))
             first = br[0]
-            base = min(main, key=lambda m: (m["lat"] - first["lat"]) ** 2 + (m["lng"] - first["lng"]) ** 2)
+            jname = JUNCTIONS.get((line, first["name"]))
+            base = next((s for s in sts if s["name"] == jname), None) if jname else None
+            if jname and base is None:
+                print(f"{line}: 분기역 {jname} 이 데이터에 없어 가까운 역을 씁니다")
+            if base is None:
+                base = min(main, key=lambda m: dist_km(m, first))
+            branches.append((first["name"], base, br))
             path = [base] + br
             out_patterns.append((rid, f"{path[-1]['name']} 방면(지선)", 0, path))
             out_patterns.append((rid, f"{base['name']} 방면(지선)", 0, path[::-1]))
-    return out_routes, out_patterns
+
+        # 직통: 본선(또는 이미 만든 직통 경로)을 분기역까지 타고 지선으로 이어지는 경로.
+        through = {}  # 지선 첫 역 이름 → 본선 끝에서 지선 끝까지의 전체 경로
+        pending = [b for b in branches if (line, b[0]) in THROUGH]
+        while pending:
+            progressed = False
+            for b in list(pending):
+                name, base, br = b
+                parents = [main] + list(through.values())
+                parent = next((p for p in parents if base in p), None)
+                if parent is None:
+                    continue  # 부모 지선의 직통 경로가 아직 없음
+                i = parent.index(base)
+                # 분기역이 본선 끝이면 본선 전체를 거슬러 올라와 잇습니다(예: 인천…소요산…연천).
+                upstream = parent[::-1] if i == 0 else parent[: i + 1]
+                through[name] = upstream + br
+                pending.remove(b)
+                progressed = True
+            if not progressed:
+                print(f"{line}: 직통 경로를 만들 수 없는 지선 {[b[0] for b in pending]}")
+                break
+        for path in through.values():
+            out_patterns.append((rid, f"{path[-1]['name']} 방면(직통)", 0, path))
+            # 돌아오는 방향은 종점이 겹치기 쉬워(소요산) 출발 지선을 함께 적습니다.
+            out_patterns.append((rid, f"{path[0]['name']} 방면({path[-1]['name']}발 직통)", 0, path[::-1]))
+
+    # 정류장 순서가 똑같은 경로는 하나만 남깁니다.
+    seen, unique = set(), []
+    for p in out_patterns:
+        k = (p[0], tuple(s["id"] for s in p[3]))
+        if k not in seen:
+            seen.add(k)
+            unique.append(p)
+    return out_routes, unique
 
 
 # ───────────────────────── DB 쓰기 ─────────────────────────
@@ -329,6 +447,7 @@ def main():
         sys.exit(2)
     if not routes:
         sys.exit("받은 노선이 없습니다.")
+    check_gaps(patterns)
     write_db(routes, patterns, "; ".join(sources))
 
 
