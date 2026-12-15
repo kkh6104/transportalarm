@@ -9,10 +9,19 @@ import org.json.JSONObject
 
 enum class AlarmMode(val label: String) { SOUND("소리"), VIBRATE("진동"), BOTH("소리와 진동") }
 
+enum class AudioOutput(val label: String) {
+    PREFER("이어폰 우선"), ONLY("이어폰 전용"), SYSTEM("시스템 알람");
+
+    companion object {
+        fun parse(value: String?) = entries.firstOrNull { it.name == value } ?: PREFER
+    }
+}
+
 data class AlarmConfig(
     val stopsBefore: Int = 2,
     val mode: AlarmMode = AlarmMode.BOTH,
     val durationMin: Int = 1,
+    val output: AudioOutput = AudioOutput.PREFER,
 )
 
 /** 탑승 한 번의 설정. 서비스가 다시 시작돼도 복원할 수 있게 저장합니다. */
@@ -34,6 +43,7 @@ data class TripPlan(
         put("routeId", routeId); put("routeType", routeType); put("routeName", routeName)
         put("line2DirectionFixed", true)
         put("direction", direction); put("destIndex", destIndex); put("startedAt", startedAt)
+        put("output", alarm.output.name)
         put("stopsBefore", alarm.stopsBefore); put("mode", alarm.mode.name); put("durationMin", alarm.durationMin)
         put("stops", JSONArray().apply {
             stops.forEach { s -> put(JSONObject().put("n", s.name).put("a", s.lat).put("o", s.lng).put("q", s.srcSeq)) }
@@ -58,7 +68,8 @@ data class TripPlan(
                     else -> direction
                 },
                 stops = stops, destIndex = o.getInt("destIndex"),
-                alarm = AlarmConfig(o.getInt("stopsBefore"), AlarmMode.valueOf(o.getString("mode")), o.getInt("durationMin")),
+                alarm = AlarmConfig(o.getInt("stopsBefore"), AlarmMode.valueOf(o.getString("mode")), o.getInt("durationMin"),
+                    AudioOutput.parse(o.optString("output"))),
                 startedAt = o.getLong("startedAt"),
             )
         }
@@ -106,6 +117,8 @@ object TripStore {
         val o = JSONObject().put("startedAt", plan.startedAt)
             .put("lastPassed", progress.lastPassed).put("alarmFired", progress.alarmFired)
             .put("alarmDone", progress.alarmDone)
+            .put("vibrationFallback", progress.vibrationFallback)
+            .put("headsetStarted", progress.headsetStarted)
         progress.alarmStartedAt?.let { o.put("alarmStartedAt", it) }
         progress.vehicle?.let { o.put("vehicle", it) }
         progress.vehicleAt?.let { o.put("vehicleAt", it) }
@@ -125,6 +138,8 @@ object TripStore {
                     alarmFired = o.getBoolean("alarmFired"),
                     alarmStartedAt = if (o.has("alarmStartedAt")) o.getLong("alarmStartedAt") else null,
                     alarmDone = o.optBoolean("alarmDone", o.getBoolean("alarmFired")),
+                    vibrationFallback = o.optBoolean("vibrationFallback"),
+                    headsetStarted = o.optBoolean("headsetStarted"),
                     vehicle = o.optString("vehicle").ifBlank { null },
                     vehicleAt = o.optLong("vehicleAt").takeIf { it > 0 },
                     updn = o.optString("updn").takeIf { it == "0" || it == "1" },
@@ -146,6 +161,8 @@ data class TripProgress(
     val alarmFired: Boolean = false,
     val alarmStartedAt: Long? = null,
     val alarmDone: Boolean = false,
+    val vibrationFallback: Boolean = false,
+    val headsetStarted: Boolean = false,
     val vehicle: String? = null,
     val vehicleAt: Long? = null,
     val updn: String? = null,
@@ -178,10 +195,12 @@ object AlarmPrefs {
             p.getInt("stopsBefore", 2),
             runCatching { AlarmMode.valueOf(p.getString("mode", "BOTH")!!) }.getOrDefault(AlarmMode.BOTH),
             p.getInt("durationMin", 1),
+            AudioOutput.parse(p.getString("output", null)),
         )
     }
     fun save(context: Context, c: AlarmConfig) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("output", c.output.name)
             .putInt("stopsBefore", c.stopsBefore).putString("mode", c.mode.name).putInt("durationMin", c.durationMin)
             .apply()
     }

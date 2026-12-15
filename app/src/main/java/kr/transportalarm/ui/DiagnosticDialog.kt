@@ -66,7 +66,9 @@ internal fun DiagnosticDialog(onDismiss: () -> Unit) {
                     Text("최근 ${lines.size}건 · 최신순", style = MaterialTheme.typography.labelMedium)
                     LazyColumn(Modifier.weight(1f)) {
                         items(lines.asReversed()) { line ->
-                            Text(line, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+                            val display = if (line.length >= 24 && line[10] == ' ' && "  [" in line)
+                                line.substring(11, 19) + "  [" + line.substringAfter("  [") else line
+                            Text(display, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
                             HorizontalDivider()
                         }
                     }

@@ -21,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kr.transportalarm.alarm.AlarmPlayer
+import kr.transportalarm.alarm.forPlayback
 import kr.transportalarm.alarm.Notifications
 import kr.transportalarm.realtime.RealtimeContext
 import kr.transportalarm.realtime.RealtimeSource
@@ -237,13 +238,22 @@ class TripService : LifecycleService() {
 
     private fun fireAlarm(status: TripStatus, durationMs: Long) {
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_ALARM, Notifications.alarm(this, status))
-        AlarmPlayer.start(this, status.plan.alarm.mode, durationMs) {
+        val config = status.plan.alarm.forPlayback(progress.vibrationFallback, progress.headsetStarted)
+        AlarmPlayer.start(this, config, durationMs,
+            onFallback = {
+                progress = progress.copy(vibrationFallback = true)
+                saveProgress()
+            },
+            onHeadset = {
+                progress = progress.copy(headsetStarted = true)
+                saveProgress()
+            },
+        ) {
             if (!progress.alarmDone) log.record("알람 종료", "재생 시간 만료")
             markAlarmDone()
             getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
             TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
         }
-        if (!AlarmPlayer.isPlaying) log.record("알람 오류", "소리·진동 재생 시작 실패")
     }
 
     private fun markAlarmDone() {
@@ -281,6 +291,7 @@ class TripService : LifecycleService() {
     override fun onDestroy() {
         if (plan != null) log.record("서비스 종료", "탑승 상태 저장됨")
         fused.removeLocationUpdates(callback)
+        if (plan != null) AlarmPlayer.stop(completed = false)
         super.onDestroy()
     }
 

@@ -1,5 +1,13 @@
 package kr.transportalarm.ui
 
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kr.transportalarm.alarm.AlarmPlayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -53,7 +61,21 @@ import kr.transportalarm.tracking.TripStatus
 
 @Composable
 private fun RouteBadge(type: String, name: String) {
-    val color = if (type == "SUBWAY") Color(0xFF00A84D) else Color(0xFF1B64DA)
+    val color = if (type != "SUBWAY") Color(0xFF1B64DA) else when (name) {
+        "1호선" -> Color(0xFF0052A4)
+        "2호선" -> Color(0xFF00A84D)
+        "3호선" -> Color(0xFFD65400)
+        "4호선" -> Color(0xFF007DB3)
+        "5호선" -> Color(0xFF8851A8)
+        "6호선" -> Color(0xFFA65B1A)
+        "7호선" -> Color(0xFF687000)
+        "8호선" -> Color(0xFFCB3667)
+        "9호선" -> Color(0xFF89713C)
+        "신분당선" -> Color(0xFFD4003B)
+        "수인분당선" -> Color(0xFF986E00)
+        "경의중앙선" -> Color(0xFF307C6D)
+        else -> Color(0xFF516175)
+    }
     Box(
         Modifier.background(color, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
     ) { Text(name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp) }
@@ -221,43 +243,49 @@ fun SetupScreen(
             return@Column
         }
 
-        val dest = state.destIndex!!
-        Card(Modifier.fillMaxWidth().clickable { pickingDest = true }) {
-            Column(Modifier.padding(14.dp)) {
-                Text("하차", style = MaterialTheme.typography.labelMedium)
-                Text("${state.stops[dest].name} · ${dest}정거장 뒤", fontWeight = FontWeight.Bold)
-                Text("바꾸려면 누르세요", style = MaterialTheme.typography.bodySmall)
+        DisposableEffect(a) { onDispose { AlarmPlayer.stopPreview() } }
+        val preview by AlarmPlayer.output.collectAsStateWithLifecycle()
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val dest = state.destIndex!!
+            Card(Modifier.fillMaxWidth().clickable { pickingDest = true }) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("하차", style = MaterialTheme.typography.labelMedium)
+                    Text("${state.stops[dest].name} · ${dest}정거장 뒤", fontWeight = FontWeight.Bold)
+                    Text("바꾸려면 누르세요", style = MaterialTheme.typography.bodySmall)
+                }
             }
-        }
 
-        Text("몇 정거장 전에 알릴까요?", fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(1, 2, 3, 4, 5).forEach { n ->
-                FilterChip(selected = a.stopsBefore == n, onClick = { onAlarm(a.copy(stopsBefore = n)) }, label = { Text("$n") })
+            Text("몇 정거장 전에 알릴까요?", fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(1, 2, 3, 4, 5).forEach { n ->
+                    FilterChip(selected = a.stopsBefore == n, onClick = { onAlarm(a.copy(stopsBefore = n)) }, label = { Text("$n") })
+                }
             }
-        }
-        if (a.stopsBefore >= dest) {
-            Text("남은 정거장이 ${dest}개라 출발하자마자 알람이 울립니다.", color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall)
-        }
-
-        Text("알람 방식", fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            AlarmMode.entries.forEach { m ->
-                FilterChip(selected = a.mode == m, onClick = { onAlarm(a.copy(mode = m)) }, label = { Text(m.label) })
+            if (a.stopsBefore >= dest) {
+                Text("남은 정거장이 ${dest}개라 출발하자마자 알람이 울립니다.", color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
             }
-        }
 
-        Text("울리는 시간", fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(1, 2, 3, 5).forEach { m ->
-                FilterChip(selected = a.durationMin == m, onClick = { onAlarm(a.copy(durationMin = m)) }, label = { Text("${m}분") })
+            Text("알람 방식", fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AlarmMode.entries.forEach { m ->
+                    FilterChip(selected = a.mode == m, onClick = { onAlarm(a.copy(mode = m)) }, label = { Text(m.label) })
+                }
             }
-        }
 
-        ChecksCard(checks, onFix)
-        Spacer(Modifier.weight(1f))
-        OutlinedButton(onClick = onTest, modifier = Modifier.fillMaxWidth()) { Text("알람 미리 듣기 (5초)") }
+            AudioStatus(a, onAlarm)
+            Text("울리는 시간", fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(1, 2, 3, 5).forEach { m ->
+                    FilterChip(selected = a.durationMin == m, onClick = { onAlarm(a.copy(durationMin = m)) }, label = { Text("${m}분") })
+                }
+            }
+
+            ChecksCard(checks, onFix)
+        }
+        OutlinedButton(onClick = onTest, modifier = Modifier.fillMaxWidth()) {
+            Text(preview?.let { "미리 듣기 중지 · $it" } ?: "알람 미리 듣기 (5초)")
+        }
         Button(
             onClick = onStart, modifier = Modifier.fillMaxWidth().height(52.dp),
             enabled = checks.none { it.required && !it.ok },
@@ -290,8 +318,9 @@ fun TrackingScreen(status: TripStatus?, onLog: () -> Unit, onStopAlarm: () -> Un
         )
         Text("다음: ${status.nextStop?.name ?: "-"}")
         Text("알람: ${p.alarm.stopsBefore}정거장 전 · ${p.alarm.mode.label} · ${p.alarm.durationMin}분" +
-            if (status.alarmFired) " · 울림 완료" else "",
+            if (status.alarmFired && !status.alarmRinging) " · 울림 완료" else "",
             style = MaterialTheme.typography.bodySmall)
+        if (!status.alarmFired || status.alarmRinging) AudioStatus(p.alarm)
         SignalRow(status)
 
         if (status.alarmRinging) {
@@ -307,7 +336,12 @@ fun TrackingScreen(status: TripStatus?, onLog: () -> Unit, onStopAlarm: () -> Un
                     i == status.lastPassed -> MaterialTheme.colorScheme.primary
                     else -> MaterialTheme.colorScheme.onSurface
                 }
-                Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                val line = MaterialTheme.colorScheme.outlineVariant
+                Row(Modifier.drawBehind {
+                    val x = 5.dp.toPx()
+                    drawLine(line, Offset(x, if (i == 0) center.y else 0f),
+                        Offset(x, if (i == p.destIndex) center.y else size.height), 2.dp.toPx())
+                }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(10.dp).background(color, CircleShape))
                     Spacer(Modifier.width(10.dp))
                     Text(s.name, color = color, fontWeight = if (i == p.destIndex) FontWeight.Bold else FontWeight.Normal)
@@ -373,7 +407,12 @@ fun AlarmScreen(status: TripStatus?, onStopAlarm: () -> Unit, onEndTrip: () -> U
             status?.let { if (it.remaining == 0) "지금 내리세요" else "${it.remaining}정거장 남음" } ?: "",
             color = onPrimary, fontSize = 22.sp,
         )
-        Spacer(Modifier.height(48.dp))
+        val playing by AlarmPlayer.output.collectAsStateWithLifecycle()
+        playing?.let {
+            Spacer(Modifier.height(12.dp))
+            Text(it, color = onPrimary)
+        }
+        Spacer(Modifier.height(36.dp))
         Button(
             onClick = onStopAlarm, modifier = Modifier.fillMaxWidth().height(64.dp),
             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = onPrimary,

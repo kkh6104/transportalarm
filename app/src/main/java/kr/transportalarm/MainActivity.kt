@@ -111,8 +111,9 @@ class MainActivity : ComponentActivity() {
                     onFix = onFix,
                     onDest = vm::setDest,
                     onAlarm = vm::setAlarm,
-                    onTest = { AlarmPlayer.start(this, setup!!.alarm.mode, 5_000) },
+                    onTest = { AlarmPlayer.preview(this, setup!!.alarm) },
                     onStart = {
+                        AlarmPlayer.stopPreview()
                         if (!vm.startTrip()) Toast.makeText(this, "내릴 정류장을 골라 주세요", Toast.LENGTH_SHORT).show()
                     },
                     onBack = vm::closeSetup,
