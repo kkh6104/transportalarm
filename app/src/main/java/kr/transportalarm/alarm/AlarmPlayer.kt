@@ -63,7 +63,9 @@ object AlarmPlayer {
         private var expected: AudioDeviceInfo? = null
         private var vibrating = false
         private var silent = false
-        private var audible = false
+        private var verified = false
+        private var focusState = FocusState.ACTIVE
+        private lateinit var playback: AlarmConfig
         private var watching = false
         private var listening = false
         private fun log(text: String) = TripLog.get(app).record(if (preview) "미리 듣기" else "오디오", text)
@@ -79,7 +81,7 @@ object AlarmPlayer {
             }
         }
         private val routing = AudioRouting.OnRoutingChangedListener {
-            if (audible && player === it) verify(0)
+            if (verified && player === it) verify(0)
         }
 
         fun begin(ms: Long) {
@@ -93,17 +95,27 @@ object AlarmPlayer {
             runCatching { prepare() }.onFailure { fallback(it.javaClass.simpleName) }
         }
 
+        private fun audioMode() = runCatching {
+            when (val mode = route.audio.mode) {
+                AudioManager.MODE_NORMAL -> "일반"
+                AudioManager.MODE_IN_CALL -> "전화"
+                AudioManager.MODE_IN_COMMUNICATION -> "음성 통신"
+                AudioManager.MODE_RINGTONE -> "벨소리"
+                else -> mode.toString()
+            }
+        }.getOrDefault("확인 불가")
+
         private fun prepare() {
             val outputs = route.outputs()
             val policy = route.policy(outputs)
-            log("${config.output.label} · 음량 ${policy.volume(config)}%")
+            // 재생 후 장치가 추가되어도 포커스 요청과 음량 검사는 같은 스트림을 사용합니다.
+            playback = policy.lockOutput(config)
+            log("${config.output.label} · ${playback.output.label} · 음량 ${policy.volume(config)}% · 모드 ${audioMode()}")
             val target = policy.target(config)
             expected = when (target) {
                 OutputTarget.VIBRATION -> return fallback(policy.fallbackReason(config) ?: "소리 사용 불가")
                 OutputTarget.SYSTEM -> null
                 OutputTarget.HEADSET -> route.headset(outputs) ?: return fallback("이어폰 없음")
-                OutputTarget.SPEAKER -> outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    ?: return fallback("스피커 없음")
             }
             val attrs = AudioAttributes.Builder()
                 .setUsage(if (expected == null) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_MEDIA)
@@ -113,16 +125,14 @@ object AlarmPlayer {
             mp.setAudioAttributes(attrs)
             mp.setDataSource(app, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
             mp.isLooping = true
+            mp.setVolume(0f, 0f)
             expected?.let {
-                if (target == OutputTarget.HEADSET) {
-                    onHeadset()
-                    ContextCompat.registerReceiver(app, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
-                        ContextCompat.RECEIVER_NOT_EXPORTED)
-                    listening = true
-                }
+                onHeadset()
+                ContextCompat.registerReceiver(app, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_NOT_EXPORTED)
+                listening = true
                 route.audio.registerAudioDeviceCallback(devices, handler)
                 watching = true
-                mp.setVolume(0f, 0f)
                 if (Build.VERSION.SDK_INT < 28 || !mp.setPreferredDevice(it)) return fallback("출력 지정 실패")
             }
             if (Build.VERSION.SDK_INT >= 28) mp.addOnRoutingChangedListener(routing, handler)
@@ -133,7 +143,7 @@ object AlarmPlayer {
                     val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                         .setAudioAttributes(attrs).setWillPauseWhenDucked(true)
                         .setOnAudioFocusChangeListener({ change ->
-                            if (change < 0) fallback("오디오 포커스 상실")
+                            if (player === mp) onFocusChange(mp, change)
                         }, handler).build()
                     focus = request
                     if (route.audio.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
@@ -143,27 +153,53 @@ object AlarmPlayer {
                     verify(10)
                 }.onFailure { fallback(it.javaClass.simpleName) }
             }
-            handler.postDelayed({ if (!audible) fallback("준비 시간 초과") }, 3500)
+            handler.postDelayed({ if (!verified && focusState == FocusState.ACTIVE) fallback("준비 시간 초과") }, 3500)
             mp.prepareAsync()
         }
 
+        private fun onFocusChange(mp: MediaPlayer, change: Int) {
+            val next = focusState.changed(change)
+            if (next == focusState) return
+            focusState = next
+            when (next) {
+                FocusState.LOST -> fallback("오디오 포커스 영구 상실")
+                FocusState.MUTED -> runCatching {
+                    mp.setVolume(0f, 0f)
+                    vibrate()
+                    label.value = if (vibrating) "일시 음소거 · 진동" else "일시 음소거"
+                    log("일시 음소거 · 포커스 $change")
+                }.onFailure { fallback(it.javaClass.simpleName) }
+                FocusState.ACTIVE -> {
+                    log("오디오 포커스 복귀")
+                    verify(10, resuming = true)
+                }
+            }
+        }
+
         // 지정 장치는 실제 경로와 다를 수 있어, 무음으로 시작하고 확인한 뒤에만 소리를 냅니다.
-        private fun verify(retries: Int) {
+        private fun verify(retries: Int, resuming: Boolean = false) {
+            if (focusState != FocusState.ACTIVE) return
             val mp = player ?: return
             runCatching {
                 val actual = route.routed(mp)
                 val device = expected
                 if (device != null && !routeMatches(device.id, actual.map { it.id })) {
-                    if (retries > 0 && !audible) {
-                        handler.postDelayed({ verify(retries - 1) }, 50)
+                    if (retries > 0 && !verified) {
+                        handler.postDelayed({ verify(retries - 1, resuming) }, 50)
                         return
                     }
                     return fallback("경로 불일치 · ${actual.joinToString { it.outputLabel() }.ifEmpty { "미확인" }}")
                 }
-                route.policy().fallbackReason(config)?.let { return fallback(it) }
-                if (!audible) {
+                route.policy().fallbackReason(playback)?.let { return fallback(it) }
+                if (!verified || resuming) {
                     mp.setVolume(1f, 1f)
-                    audible = true
+                    if (config.mode == AlarmMode.SOUND && vibrating) {
+                        route.vibrator.cancel()
+                        vibrating = false
+                    }
+                }
+                if (!verified) {
+                    verified = true
                     monitor()
                 }
                 val result = actual.joinToString { it.outputLabel() }.ifEmpty { "시스템 알람" }
@@ -187,7 +223,7 @@ object AlarmPlayer {
             silent = true
             releaseSound()
             onFallback()
-            log("소리 중지 · $reason")
+            log("소리 중지 · $reason · 모드 ${audioMode()}")
             vibrate()
             showVibration()
         }

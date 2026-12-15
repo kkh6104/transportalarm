@@ -33,7 +33,6 @@ internal fun AudioStatus(config: AlarmConfig, onChange: ((AlarmConfig) -> Unit)?
     val expected = when (target) {
         OutputTarget.HEADSET -> policy.headset.orEmpty()
         OutputTarget.SYSTEM -> "시스템 알람"
-        OutputTarget.SPEAKER -> "휴대폰 스피커"
         OutputTarget.VIBRATION -> if (policy.canVibrate) "진동" else "소리와 진동 사용 불가"
     }
     val reason = policy.fallbackReason(config)
@@ -51,10 +50,12 @@ internal fun AudioStatus(config: AlarmConfig, onChange: ((AlarmConfig) -> Unit)?
         }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val stream = if (config.output == AudioOutput.SYSTEM) "알람" else "미디어"
+                val stream = if (policy.usesAlarm(config)) "알람" else "미디어"
                 Text("${policy.headset ?: "이어폰 미연결"} · $stream 음량 ${policy.volume(config)}%", fontWeight = FontWeight.SemiBold)
                 Text(when (config.output) {
-                    AudioOutput.PREFER -> "시작할 때 이어폰이 없으면 휴대폰으로 울려요. 재생 중 연결이 끊기면 진동으로 바뀝니다."
+                    AudioOutput.PREFER -> if (!policy.routingSupported)
+                        "Android 8에서는 시스템 알람으로 울립니다. 이어폰과 휴대폰에서 함께 울릴 수 있어요."
+                    else "이어폰이 없으면 시스템 알람으로 울려요. 이어폰 재생 중 연결이 끊기면 진동으로 바뀝니다."
                     AudioOutput.ONLY -> "이어폰 출력을 확인할 수 없거나 연결이 끊기면 진동으로 바뀝니다."
                     AudioOutput.SYSTEM -> "기기 설정에 따라 휴대폰과 이어폰에서 함께 울릴 수 있어요."
                 }, style = small)
