@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kr.transportalarm.data.PatternWithRoute
+import kr.transportalarm.data.TransitDataStore
 import kr.transportalarm.data.TransitDatabase
 import kr.transportalarm.tracking.AlarmConfig
 import kr.transportalarm.tracking.AlarmPrefs
@@ -31,6 +32,8 @@ import kr.transportalarm.tracking.TripStop
 data class StartState(
     val hasData: Boolean = true,
     val dataInfo: String = "",
+    /** 노선 데이터 갱신 상태 안내 */
+    val updateInfo: String = "",
     val location: Location? = null,
     val heading: Double? = null,
     val candidates: List<RouteCandidate> = emptyList(),
@@ -48,7 +51,7 @@ data class SetupState(
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    private val hasData = TransitDatabase.hasBundledData(app)
+    private var hasData = TransitDatabase.hasData(app)
     private val dao by lazy { TransitDatabase.get(app).dao() }
     private val fused = LocationServices.getFusedLocationProviderClient(app)
 
@@ -62,12 +65,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var refreshJob: Job? = null
 
     init {
-        if (hasData) viewModelScope.launch {
-            val routes = runCatching { dao.routeCount() }.getOrDefault(0)
-            val built = runCatching { dao.meta("built_at") }.getOrNull() ?: "?"
-            _start.update { it.copy(dataInfo = "노선 ${routes}개 · 데이터 기준 $built") }
+        viewModelScope.launch {
+            if (hasData) loadDataInfo()
+            checkDataUpdate()
         }
     }
+
+    private suspend fun loadDataInfo() {
+        val routes = runCatching { dao.routeCount() }.getOrDefault(0)
+        val built = runCatching { dao.meta("built_at") }.getOrNull() ?: "?"
+        _start.update { it.copy(hasData = true, dataInfo = "노선 ${routes}개 · 데이터 기준 $built") }
+    }
+
+    /** 매월 올라오는 새 노선 데이터를 확인합니다. 데이터가 하나도 없으면 바로 받아서 씁니다. */
+    private suspend fun checkDataUpdate() {
+        val app = getApplication<Application>()
+        val current = if (hasData) runCatching { dao.meta("version")?.toLongOrNull() }.getOrNull() ?: 0L else 0L
+        if (!hasData) _start.update { it.copy(updateInfo = "노선 데이터를 내려받는 중입니다…") }
+        when (val r = TransitDataStore.checkForUpdate(app, current, force = !hasData)) {
+            is TransitDataStore.Result.Downloaded -> {
+                if (!hasData) {
+                    hasData = true
+                    _start.update { it.copy(updateInfo = "") }
+                    loadDataInfo()
+                    refreshCandidates()
+                } else {
+                    _start.update { it.copy(updateInfo = "새 노선 데이터(${r.builtAt})를 받았습니다. 앱을 완전히 닫았다 열면 적용됩니다.") }
+                }
+            }
+            is TransitDataStore.Result.Failed ->
+                if (!hasData) _start.update { it.copy(updateInfo = "노선 데이터를 받지 못했습니다: ${r.reason}") }
+            else -> if (!hasData) _start.update { it.copy(updateInfo = "") }
+        }
+    }
+
+    fun retryDataDownload() = viewModelScope.launch { checkDataUpdate() }
 
     private val callback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {

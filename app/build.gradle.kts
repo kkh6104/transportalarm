@@ -15,6 +15,13 @@ val localProps = Properties().apply {
 }
 fun key(name: String) = (localProps.getProperty(name) ?: "").replace("\"", "")
 
+// 앱이 받아들일 노선 DB 의 표 구조 해시. Room 이 만든 스키마 파일에서 읽습니다.
+val transitSchemaHash: String = rootProject.file("app/schemas/kr.transportalarm.data.TransitDatabase/1.json")
+    .takeIf { it.exists() }
+    ?.readText()
+    ?.let { Regex("\"identityHash\"\\s*:\\s*\"(\\w+)\"").find(it)?.groupValues?.get(1) }
+    ?: ""
+
 android {
     namespace = "kr.transportalarm"
     compileSdk {
@@ -29,6 +36,12 @@ android {
         versionName = "0.1.0"
         buildConfigField("String", "DATA_GO_KR_KEY", "\"${key("DATA_GO_KR_KEY")}\"")
         buildConfigField("String", "SEOUL_DATA_KEY", "\"${key("SEOUL_DATA_KEY")}\"")
+        // 매월 GitHub Actions 가 올리는 노선 데이터 위치(.github/workflows/update-transit-data.yml)
+        buildConfigField(
+            "String", "TRANSIT_DATA_URL",
+            "\"https://github.com/kkh6104/transportalarm/releases/download/transit-data/\"",
+        )
+        buildConfigField("String", "TRANSIT_SCHEMA_HASH", "\"$transitSchemaHash\"")
     }
 
     buildFeatures {

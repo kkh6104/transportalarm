@@ -9,8 +9,12 @@
   DATA_GO_KR_KEY=...   공공데이터포털: 서울특별시_노선정보조회 서비스 (버스 노선·경유 정류소)
   SEOUL_DATA_KEY=...   서울 열린데이터광장: 서울교통공사 노선별 지하철역 정보, 역사마스터(좌표)
 
-API 응답은 tools/.cache/ 에 저장되므로, 일일 호출 한도(개발계정 1,000건)에 걸려 멈추면
-다음 날 같은 명령을 다시 실행하면 이어서 받습니다.
+API 응답은 tools/.cache/ 에 저장되므로, 일일 호출 한도(개발계정 1,000건)에 걸려 멈추면(종료 코드 2)
+다음 날 같은 명령을 다시 실행하면 이어서 받습니다. 저장한 지 --refresh-days(기본 20일)가 지난 응답은
+다시 받으므로, 한 달에 한 번 실행하면 그달 노선도가 반영됩니다.
+
+  --manifest out/transit-data.json   앱이 새 데이터를 확인할 때 읽는 버전 정보(JSON)를 함께 씁니다.
+  --smoke                            API 마다 한 번씩만 호출해 키·접속을 확인하고 끝냅니다.
 
 결과: app/src/main/assets/databases/transit.db
 표 구조는 Room 이 만든 app/schemas/.../1.json 을 그대로 따릅니다.
@@ -25,7 +29,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, "tools", ".cache")
@@ -56,11 +60,26 @@ def read_local_properties():
     return props
 
 
+REFRESH_SECONDS = 20 * 86400
+
+
+def _cacheable(data):
+    """정상 응답만 캐시합니다. 오류(한도 초과 등)를 저장하면 다음 실행이 계속 실패합니다."""
+    header = data.get("msgHeader") if isinstance(data, dict) else None
+    if header is not None:
+        return str(header.get("headerCd", "")) in ("0", "4")
+    if isinstance(data, dict) and "RESULT" in data and len(data) == 1:
+        return False  # 서울 열린데이터광장 오류 응답
+    if isinstance(data, dict) and "errorMessage" in data:
+        return str((data.get("errorMessage") or {}).get("code", "")).startswith("INFO-0")
+    return True
+
+
 def fetch_json(url, cache_key, calls):
     """URL 을 받아 JSON 으로 돌려줍니다. 같은 요청은 캐시에서 읽습니다."""
     os.makedirs(CACHE, exist_ok=True)
     path = os.path.join(CACHE, hashlib.sha1(cache_key.encode()).hexdigest() + ".json")
-    if os.path.exists(path):
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < REFRESH_SECONDS:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     if calls["left"] <= 0:
@@ -83,8 +102,9 @@ def fetch_json(url, cache_key, calls):
         if "LIMITED_NUMBER_OF_SERVICE_REQUESTS" in text:
             raise QuotaExceeded()
         raise RuntimeError(f"JSON 이 아닌 응답: {text[:300]}")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    if _cacheable(data):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
     time.sleep(0.05)
     return data
 
@@ -381,7 +401,27 @@ def collect_subway(key, calls, coords_csv=None):
 
 # ───────────────────────── DB 쓰기 ─────────────────────────
 
-def write_db(routes, patterns, sources):
+def content_hash(routes, patterns):
+    """노선·경로·정류장 내용만으로 만든 해시. 내용이 같으면 새로 배포하지 않는 데 씁니다."""
+    h = hashlib.sha256()
+    for r in sorted(routes):
+        h.update(repr(r).encode())
+    for rid, direction, circular, stops in sorted(patterns, key=lambda p: (p[0], p[1], [s["id"] for s in p[3]])):
+        h.update(repr((rid, direction, circular)).encode())
+        for s in stops:
+            h.update(repr((s["id"], s["name"], round(s["lat"], 6), round(s["lng"], 6), s["seq"])).encode())
+    return h.hexdigest()
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_db(routes, patterns, sources, manifest=None):
     with open(SCHEMA, encoding="utf-8") as f:
         db = json.load(f)["database"]
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
@@ -404,8 +444,13 @@ def write_db(routes, patterns, sources):
         rows = [(pid, i, s["id"], s["name"], s["lat"], s["lng"], s["seq"]) for i, s in enumerate(stops)]
         con.executemany("INSERT INTO pattern_stop VALUES (?,?,?,?,?,?,?)", rows)
         n_stops += len(rows)
+    # 버전은 UTC 기준 생성 시각(yyyyMMddHHmm). 앱은 이 숫자가 더 크면 새 데이터로 봅니다.
+    version = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+    chash = content_hash(routes, patterns)
     con.executemany("INSERT INTO meta VALUES (?,?)", [
         ("built_at", date.today().isoformat()),
+        ("version", version),
+        ("content_hash", chash),
         ("sources", sources),
     ])
     con.commit()
@@ -414,6 +459,23 @@ def write_db(routes, patterns, sources):
     os.replace(tmp, OUT)
     size = os.path.getsize(OUT) / 1024 / 1024
     print(f"\n완료: 노선 {len(routes)}개, 경로 {len(patterns)}개, 정류장 {n_stops}개 → {OUT} ({size:.1f} MB)")
+    if manifest:
+        os.makedirs(os.path.dirname(os.path.abspath(manifest)), exist_ok=True)
+        info = {
+            "version": int(version),
+            "built_at": date.today().isoformat(),
+            "schema_version": db["version"],
+            "schema_hash": db["identityHash"],
+            "content_hash": chash,
+            "sha256": file_sha256(OUT),
+            "size": os.path.getsize(OUT),
+            "routes": len(routes),
+            "patterns": len(patterns),
+            "stops": n_stops,
+        }
+        with open(manifest, "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=2)
+        print(f"버전 정보: {manifest} (version {version})")
 
 
 def main():
@@ -425,7 +487,21 @@ def main():
     ap.add_argument("--skip-subway", action="store_true")
     ap.add_argument("--subway-coords", help="역명,호선,위도,경도 열이 있는 CSV (역사마스터 API 대신)")
     ap.add_argument("--max-calls", type=int, default=950, help="이번 실행에서 보낼 최대 API 호출 수")
+    ap.add_argument("--refresh-days", type=float, default=20, help="이보다 오래된 캐시 응답은 다시 받음")
+    ap.add_argument("--cache-dir", help="API 응답 캐시 폴더 (기본 tools/.cache)")
+    ap.add_argument("--out", help="만들 DB 경로 (기본 app/src/main/assets/databases/transit.db)")
+    ap.add_argument("--manifest", help="버전 정보 JSON 을 쓸 경로")
+    ap.add_argument("--smoke", action="store_true", help="API 마다 한 번만 호출해 접속·키를 확인")
     a = ap.parse_args()
+
+    global CACHE, OUT, REFRESH_SECONDS
+    if a.cache_dir:
+        CACHE = os.path.abspath(a.cache_dir)
+    if a.out:
+        OUT = os.path.abspath(a.out)
+    REFRESH_SECONDS = a.refresh_days * 86400
+    if a.smoke:
+        sys.exit(smoke(a.data_go_kr_key, a.seoul_key))
 
     calls = {"left": a.max_calls}
     routes, patterns, sources = [], [], []
@@ -448,7 +524,34 @@ def main():
     if not routes:
         sys.exit("받은 노선이 없습니다.")
     check_gaps(patterns)
-    write_db(routes, patterns, "; ".join(sources))
+    write_db(routes, patterns, "; ".join(sources), a.manifest)
+
+
+def smoke(bus_key, seoul_key):
+    """캐시 없이 API 마다 한 번씩 호출합니다. 해외 서버(GitHub Actions 등)에서 접속되는지 확인용."""
+    tests = []
+    if bus_key:
+        k = bus_key if "%" in bus_key else urllib.parse.quote(bus_key, safe="")
+        tests.append(("버스 노선목록", f"{BUS_BASE}/getBusRouteList?serviceKey={k}&strSrch=146&resultType=json"))
+    if seoul_key:
+        tests.append(("지하철역 목록", f"{SEOUL_BASE}/{seoul_key}/json/SearchSTNBySubwayLineInfo/1/2/"))
+        tests.append(("역사마스터", f"{SEOUL_BASE}/{seoul_key}/json/subwayStationMaster/1/2/"))
+    failed = 0
+    for name, url in tests:
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                text = r.read().decode("utf-8", "replace")
+            data = json.loads(text)
+            ok = _cacheable(data) and "RESULT" not in data
+            print(f"{'OK ' if ok else 'ERR'} {name}: {text[:160] if not ok else '정상 응답'}")
+            failed += 0 if ok else 1
+        except Exception as e:
+            print(f"ERR {name}: {type(e).__name__}: {e}")
+            failed += 1
+    if not tests:
+        print("키가 없습니다.")
+        return 1
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

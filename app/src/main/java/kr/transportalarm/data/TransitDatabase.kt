@@ -15,21 +15,35 @@ abstract class TransitDatabase : RoomDatabase() {
 
     companion object {
         const val ASSET = "databases/transit.db"
+        /** 앱에 넣어 둔 DB 를 복사해 쓰는 파일 이름 */
+        const val BUNDLED_NAME = "transit.db"
 
         @Volatile private var instance: TransitDatabase? = null
 
-        /** tools/build_transit_db.py 로 만든 DB가 assets 에 없으면 null. */
         fun hasBundledData(context: Context): Boolean =
             context.assets.list("databases")?.contains("transit.db") == true
 
+        /** 쓸 수 있는 노선 데이터가 있는지(앱에 넣은 것 또는 내려받은 것). */
+        fun hasData(context: Context): Boolean =
+            hasBundledData(context) || TransitDataStore.activeDownloaded(context) != null ||
+                TransitDataStore.hasPending(context)
+
         fun get(context: Context): TransitDatabase =
             instance ?: synchronized(this) {
-                instance ?: Room.databaseBuilder(context.applicationContext, TransitDatabase::class.java, "transit.db")
-                    .createFromAsset(ASSET)
-                    // 노선 데이터는 읽기 전용이므로, 앱 업데이트로 DB 버전이 바뀌면 assets 에서 다시 복사합니다.
-                    .fallbackToDestructiveMigration(true)
-                    .build()
-                    .also { instance = it }
+                instance ?: open(context.applicationContext).also { instance = it }
             }
+
+        private fun open(context: Context): TransitDatabase {
+            // 프로세스가 새로 시작될 때만 내려받은 새 데이터로 바꿉니다(탑승 중에는 바꾸지 않음).
+            TransitDataStore.applyPending(context)
+            val downloaded = TransitDataStore.activeDownloaded(context)
+            val builder = if (downloaded != null) {
+                Room.databaseBuilder(context, TransitDatabase::class.java, downloaded)
+            } else {
+                Room.databaseBuilder(context, TransitDatabase::class.java, BUNDLED_NAME).createFromAsset(ASSET)
+            }
+            // 노선 데이터는 읽기 전용이므로, 앱 업데이트로 DB 버전이 바뀌면 다시 복사합니다.
+            return builder.fallbackToDestructiveMigration(true).build()
+        }
     }
 }

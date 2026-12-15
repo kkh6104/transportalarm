@@ -22,9 +22,22 @@
    ```
    python tools/build_transit_db.py
    ```
-   `app/src/main/assets/databases/transit.db` 가 생깁니다. 개발계정 일일 한도(1,000건)에 걸려 멈추면
+   `app/src/main/assets/databases/transit.db` 가 생깁니다(앱에 넣는 예비 데이터, 없어도 앱이 처음 실행할 때 내려받음). 개발계정 일일 한도(1,000건)에 걸려 멈추면
    다음 날 같은 명령을 다시 실행하면 캐시(`tools/.cache`)를 이용해 이어서 받습니다.
 4. **Android Studio 로 열고 실기기에서 실행**
+
+## 노선 데이터 자동 갱신
+
+노선도가 바뀌어도 앱을 다시 배포하지 않도록, 데이터는 GitHub Releases 로 따로 내보냅니다.
+
+1. `.github/workflows/update-transit-data.yml` 이 매월 2~4일 03:00(KST)에 실행됩니다.
+   버스 API 개발계정 한도(하루 1,000건) 때문에 하루에 다 못 받으면 Actions 캐시에 이어 쌓고 다음 날 마저 받습니다.
+2. 다 받으면 `transit.db` 와 버전 정보 `transit-data.json` 을 `transit-data` 릴리스에 올립니다. 내용이 지난번과 같으면 올리지 않습니다.
+3. 앱은 하루 한 번 `transit-data.json` 을 확인해, 더 새 버전이면 DB 를 내려받아 크기·SHA-256·표 구조를 검사합니다.
+   검사를 통과한 파일은 다음에 앱 프로세스가 시작될 때 적용됩니다. 앱에 넣어 둔 DB 가 없으면 바로 내려받아 씁니다.
+
+필요한 저장소 Secrets: `DATA_GO_KR_KEY`, `SEOUL_DATA_KEY`.
+Actions 탭에서 `Update transit data` 를 수동 실행할 때 `smoke_only` 를 켜면 API 접속만 확인합니다.
 
 ## 화면
 

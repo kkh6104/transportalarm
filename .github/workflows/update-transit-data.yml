@@ -1,0 +1,104 @@
+# 매월 서울 버스·지하철 노선 데이터를 새로 받아 GitHub Releases(transit-data 태그)에 올립니다.
+# 앱은 실행할 때 transit-data.json 의 version 을 확인하고 새 데이터만 내려받습니다.
+#
+# 필요한 저장소 Secrets: DATA_GO_KR_KEY, SEOUL_DATA_KEY
+#
+# 버스 API 개발계정은 하루 1,000건이라 한 번에 다 받지 못합니다. 그래서 매월 2~4일 03:00(KST)에
+# 세 번 돌면서 받은 응답을 Actions 캐시에 이어 쌓고, 다 받은 날 DB 를 만들어 올립니다.
+# 내용이 지난번과 같으면 올리지 않습니다.
+name: Update transit data
+
+on:
+  schedule:
+    - cron: "0 18 1,2,3 * *"   # UTC 18:00 = 다음 날 03:00 KST
+  workflow_dispatch:
+    inputs:
+      smoke_only:
+        description: "API 접속만 확인 (데이터는 받지 않음)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: transit-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+      SEOUL_DATA_KEY: ${{ secrets.SEOUL_DATA_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: transit-data
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: API 접속 확인
+        run: python tools/build_transit_db.py --smoke
+
+      - name: 지난 실행의 API 응답 캐시 복원
+        if: ${{ !inputs.smoke_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-ci
+          key: transit-cache-${{ github.run_id }}
+          restore-keys: transit-cache-
+
+      - name: 노선 데이터 받기
+        id: build
+        if: ${{ !inputs.smoke_only }}
+        run: |
+          set +e
+          python tools/build_transit_db.py --cache-dir .cache-ci --out out/transit.db --manifest out/transit-data.json
+          code=$?
+          set -e
+          if [ "$code" = "2" ]; then
+            echo "일일 호출 한도에 도달했습니다. 다음 예약 실행에서 이어 받습니다." >> "$GITHUB_STEP_SUMMARY"
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+          elif [ "$code" = "0" ]; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$code"
+          fi
+
+      - name: API 응답 캐시 저장
+        if: ${{ always() && !inputs.smoke_only }}
+        uses: actions/cache/save@v4
+        with:
+          path: .cache-ci
+          key: transit-cache-${{ github.run_id }}
+
+      - name: 바뀐 경우에만 Releases 에 올리기
+        if: ${{ steps.build.outputs.complete == 'true' }}
+        run: |
+          new_hash=$(python -c "import json;print(json.load(open('out/transit-data.json'))['content_hash'])")
+          old_hash=""
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if gh release download "$RELEASE_TAG" -p transit-data.json -D prev 2>/dev/null; then
+              old_hash=$(python -c "import json;print(json.load(open('prev/transit-data.json')).get('content_hash',''))")
+            fi
+          else
+            gh release create "$RELEASE_TAG" --title "노선 데이터" \
+              --notes "앱이 내려받는 서울 버스·지하철 노선 데이터입니다. 매월 자동으로 갱신됩니다." --latest=false
+          fi
+          if [ "$new_hash" = "$old_hash" ]; then
+            echo "노선 데이터가 지난번과 같아 올리지 않았습니다." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # DB 를 먼저 올리고 버전 정보를 나중에 올려, 앱이 새 버전을 보면 DB 도 이미 있게 합니다.
+          gh release upload "$RELEASE_TAG" out/transit.db --clobber
+          gh release upload "$RELEASE_TAG" out/transit-data.json --clobber
+          {
+            echo "### 새 노선 데이터를 올렸습니다"
+            echo '```json'
+            cat out/transit-data.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

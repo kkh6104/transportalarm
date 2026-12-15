@@ -93,6 +93,7 @@ fun StartScreen(
     onChoosePattern: (PatternWithRoute) -> Unit,
     onSearchToggle: (Boolean) -> Unit,
     onQuery: (String) -> Unit,
+    onRetryData: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("내리기 전에", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -100,12 +101,13 @@ fun StartScreen(
 
         if (!state.hasData) {
             Text(
-                "노선 데이터가 없습니다. tools/build_transit_db.py 로 transit.db 를 만든 뒤 " +
-                    "app/src/main/assets/databases/ 에 넣고 다시 빌드해 주세요.",
+                state.updateInfo.ifEmpty { "노선 데이터가 없습니다. 인터넷에 연결한 뒤 다시 시도해 주세요." },
                 color = MaterialTheme.colorScheme.error,
             )
+            if (!state.updateInfo.endsWith("…")) OutlinedButton(onClick = onRetryData) { Text("다시 시도") }
             return@Column
         }
+        if (state.updateInfo.isNotEmpty()) Text(state.updateInfo, style = MaterialTheme.typography.bodySmall)
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(

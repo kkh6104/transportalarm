@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
                     onChoosePattern = vm::choose,
                     onSearchToggle = vm::setSearching,
                     onQuery = vm::search,
+                    onRetryData = { vm.retryDataDownload() },
                 )
             }
         }
