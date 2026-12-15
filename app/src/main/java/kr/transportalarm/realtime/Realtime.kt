@@ -23,6 +23,7 @@ interface RealtimeSource {
 
     /** 확정한 차량(버스 차량 ID, 열차 번호). 서비스가 다시 시작될 때 복원하려고 저장합니다. */
     var vehicle: String?
+    val diagnostic: String get() = ""
 
     companion object {
         private val proxy = BuildConfig.REALTIME_PROXY_URL.trimEnd('/')
@@ -80,10 +81,13 @@ private suspend fun httpGet(url: String): String = withContext(Dispatchers.IO) {
  */
 class BusRealtime(private val plan: TripPlan, private val proxy: String) : RealtimeSource {
     override var vehicle: String? = null
+    override var diagnostic: String = ""
+        private set
 
     internal data class Bus(val vehId: String, val sectOrd: Int, val lat: Double, val lng: Double)
 
     override suspend fun poll(current: () -> RealtimeContext): Int? = runCatching {
+        diagnostic = "버스 목록 없음"
         val body = httpGet("$proxy/bus/positions?routeId=${URLEncoder.encode(plan.routeId, "UTF-8")}")
         val items = JSONObject(body).optJSONObject("msgBody")?.optJSONArray("itemList") ?: return@runCatching null
         val buses = (0 until items.length()).map { items.getJSONObject(it) }.mapNotNull {
@@ -95,7 +99,7 @@ class BusRealtime(private val plan: TripPlan, private val proxy: String) : Realt
             )
         }
         select(buses.filter { it.vehId.isNotBlank() }, current())
-    }.getOrNull()
+    }.onFailure { diagnostic = "조회 실패 ${it.javaClass.simpleName}" }.getOrNull()
 
     internal fun select(buses: List<Bus>, ctx: RealtimeContext): Int? {
         val known = vehicle?.let { id -> buses.firstOrNull { it.vehId == id } }
@@ -107,20 +111,30 @@ class BusRealtime(private val plan: TripPlan, private val proxy: String) : Realt
             else -> pick(buses, seq, ctx.lat, ctx.lng)
         }
         if (bus == null) {
+            diagnostic = when {
+                vehicle != null -> "확정 차량 응답 누락 또는 순번 불일치"
+                ctx.lat == null || ctx.lng == null -> "GPS 위치 대기"
+                else -> "150m 이내 정류장 순번 일치 차량 없음"
+            }
             if (ctx.gpsFresh) vehicle = null
             return null
         }
+        diagnostic = "버스 순번 ${bus.sectOrd} · 이동 범위 이탈"
         if (bus.sectOrd > plan.stops.last().srcSeq) {
             vehicle = null
             return null
         }
         val index = plan.stops.indexOfLast { it.srcSeq in 1..bus.sectOrd }
         // 첫 탑승 정류장 직전의 차량은 잘라낸 경로에 아직 포함되지 않습니다.
-        if (index < 0 && ctx.lastPassed == 0 && bus.sectOrd == seq - 1) return null
+        if (index < 0 && ctx.lastPassed == 0 && bus.sectOrd == seq - 1) {
+            diagnostic = "탑승 정류장 직전"
+            return null
+        }
         if (index < 0 || index - ctx.lastPassed !in -1..ctx.maxAdvance(30_000L)) {
             vehicle = null
             return null
         }
+        diagnostic = "버스 순번 ${bus.sectOrd} · " + if (bus == known) "유지" else "식별"
         vehicle = bus.vehId
         return index
     }
@@ -159,6 +173,8 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
     private data class Match(val hits: Set<Int>)
 
     override var vehicle: String? = null
+    override var diagnostic: String = ""
+        private set
     internal var learnedUpdn: String? = null
     private var pendingUpdn: String? = null
     private var lastIndex: Int? = null
@@ -173,6 +189,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
     }
 
     override suspend fun poll(current: () -> RealtimeContext): Int? = runCatching {
+        diagnostic = "열차 목록 없음"
         val line = URLEncoder.encode(realtimeLineName(plan.routeName), "UTF-8")
         val body = httpGet("$proxy/subway/positions?line=$line")
         val arr = JSONObject(body).optJSONArray("realtimePositionList") ?: return@runCatching null
@@ -182,7 +199,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
             )
         }
         select(trains, current())
-    }.getOrNull()
+    }.onFailure { diagnostic = "조회 실패 ${it.javaClass.simpleName}" }.getOrNull()
 
     private fun indexOf(station: String, from: Int) =
         (from.coerceAtLeast(0) until plan.stops.size).firstOrNull { normalize(plan.stops[it].name) == station }
@@ -223,7 +240,12 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
     internal fun select(trains: Map<String, Train>, ctx: RealtimeContext): Int? {
         val lp = ctx.lastPassed
         // 2호선 순환은 펼친 목록에서 양방향 종착역이 모두 앞에 보이므로 방향 이름을 먼저 씁니다.
-        val expected = namedUpdn ?: resolveDirection(trains, lp - 1) ?: return null
+        val expected = namedUpdn ?: resolveDirection(trains, lp - 1)
+        if (expected == null) {
+            diagnostic = pendingUpdn?.let { "방향 변경 재확인 중 · $it" } ?: "방향 판별 대기"
+            return null
+        }
+        diagnostic = "상하행 $expected"
         val usable = trains.filter { (no, tr) -> no.isNotBlank() && tr.updn == expected }
             .mapNotNull { (no, tr) -> indexOf(tr.station, lp - 1)?.let { no to it } }.toMap()
 
@@ -238,7 +260,10 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
                 return idx
             }
             clearTrain()
-            if (idx != null) return null
+            if (idx != null) {
+                diagnostic += " · 위치 불일치로 확정 해제"
+                return null
+            }
         }
 
         if (ctx.gpsFresh) {
@@ -252,6 +277,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
                 next[no] = if (off == 0) Match(m.hits + lp) else m
             }
             gpsMatches.clear(); gpsMatches.putAll(next)
+            diagnostic += " · GPS 후보 ${next.size}대"
             val confirmed = next.filterValues { it.hits.size >= GPS_MATCH_STOPS }
             if (confirmed.size == 1 && next.count { it.value.hits.isNotEmpty() } == 1) {
                 vehicle = confirmed.keys.first()
@@ -274,7 +300,9 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
             }
         }
         blind.clear(); blind.putAll(next)
+        diagnostic += " · 후보 ${next.size}대"
         val only = next.entries.singleOrNull() ?: return null
+        diagnostic += " · 전진 ${only.value.forwardMoves}회"
         if (only.value.forwardMoves < CONFIRM_MOVES) return null
         vehicle = only.key
         lastIndex = only.value.index

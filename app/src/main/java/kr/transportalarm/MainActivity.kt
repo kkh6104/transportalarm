@@ -17,6 +17,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -30,6 +32,7 @@ import kr.transportalarm.tracking.TripService
 import kr.transportalarm.tracking.TripStore
 import kr.transportalarm.ui.AppTheme
 import kr.transportalarm.ui.Checks
+import kr.transportalarm.ui.DiagnosticDialog
 import kr.transportalarm.ui.Fix
 import kr.transportalarm.ui.MainViewModel
 import kr.transportalarm.ui.SetupScreen
@@ -82,6 +85,12 @@ class MainActivity : ComponentActivity() {
         val start by vm.start.collectAsStateWithLifecycle()
         val setup by vm.setup.collectAsStateWithLifecycle()
 
+        var showLog by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(trip?.alarmRinging) {
+            if (trip?.alarmRinging == true) showLog = false
+        }
+        if (showLog) DiagnosticDialog { showLog = false }
+
         val locationOk = checks.firstOrNull()?.ok == true
         LaunchedEffect(locationOk, hasPlan) {
             if (locationOk && !hasPlan) vm.startLocating() else vm.stopLocating()
@@ -90,6 +99,7 @@ class MainActivity : ComponentActivity() {
         when {
             hasPlan -> TrackingScreen(
                 status = trip,
+                onLog = { showLog = true },
                 onStopAlarm = { startService(android.content.Intent(this, TripService::class.java).setAction(TripService.ACTION_STOP_ALARM)) },
                 onEnd = { TripService.stop(this) },
             )
@@ -112,6 +122,7 @@ class MainActivity : ComponentActivity() {
                 if (start.searching) BackHandler { vm.setSearching(false) }
                 StartScreen(
                     state = start,
+                    onLog = { showLog = true },
                     checks = checks,
                     onFix = onFix,
                     onChoose = vm::choose,

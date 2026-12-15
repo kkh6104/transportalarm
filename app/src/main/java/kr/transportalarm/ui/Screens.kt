@@ -87,6 +87,7 @@ fun ChecksCard(checks: List<Check>, onFix: (Fix) -> Unit) {
 @Composable
 fun StartScreen(
     state: StartState,
+    onLog: () -> Unit,
     checks: List<Check>,
     onFix: (Fix) -> Unit,
     onChoose: (RouteCandidate) -> Unit,
@@ -96,7 +97,10 @@ fun StartScreen(
     onRetryData: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("내리기 전에", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("내리기 전에", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            TextButton(onClick = onLog) { Text("진단 로그") }
+        }
         ChecksCard(checks, onFix)
 
         if (!state.hasData) {
@@ -264,7 +268,7 @@ fun SetupScreen(
 // ───────────────────────── 탑승 중 ─────────────────────────
 
 @Composable
-fun TrackingScreen(status: TripStatus?, onStopAlarm: () -> Unit, onEnd: () -> Unit) {
+fun TrackingScreen(status: TripStatus?, onLog: () -> Unit, onStopAlarm: () -> Unit, onEnd: () -> Unit) {
     var confirmEnd by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         if (status == null) {
@@ -276,7 +280,8 @@ fun TrackingScreen(status: TripStatus?, onStopAlarm: () -> Unit, onEnd: () -> Un
         Row(verticalAlignment = Alignment.CenterVertically) {
             RouteBadge(p.routeType, p.routeName)
             Spacer(Modifier.width(8.dp))
-            Text(p.direction)
+            Text(p.direction, Modifier.weight(1f))
+            TextButton(onClick = onLog) { Text("진단 로그") }
         }
         Text("${p.destination.name}까지", style = MaterialTheme.typography.titleMedium)
         Text(

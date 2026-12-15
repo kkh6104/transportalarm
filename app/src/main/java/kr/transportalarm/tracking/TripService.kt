@@ -33,6 +33,7 @@ import kr.transportalarm.realtime.pollForProgress
  */
 class TripService : LifecycleService() {
 
+    private val log by lazy { TripLog.get(this) }
     private val fused by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private var tracker: ProgressTracker? = null
     private var plan: TripPlan? = null
@@ -83,6 +84,10 @@ class TripService : LifecycleService() {
             if (it is SubwayRealtime) it.learnedUpdn = progress.updn
         }
         lastGoodFix = null
+        log.record(if (saved == null) "탑승 시작" else "서비스 복원",
+            "${p.routeName} ${p.direction} · ${p.stops.first().name} → ${p.destination.name} · " +
+                "${p.alarm.stopsBefore}정거장 전 ${p.alarm.mode.label} ${p.alarm.durationMin}분 · " +
+                "차량 ${progress.vehicle ?: "미확정"} · 실시간 ${if (realtime == null) "꺼짐" else "켜짐"}")
         publish(Signal.LOST, restoring = true)
 
         val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000)
@@ -103,14 +108,18 @@ class TripService : LifecycleService() {
 
     private fun onLocation(loc: Location) {
         val t = tracker ?: return
+        val accuracy = "±${loc.accuracy.toInt()}m"
         if (loc.accuracy > WEAK_ACCURACY_M) {
+            log.record("GPS", "$accuracy · 정확도 부족")
             publish(Signal.WEAK)
             return
         }
         if (t.update(loc.latitude, loc.longitude, loc.accuracy) == ProgressTracker.Match.ON_ROUTE) {
+            log.record("GPS", "$accuracy · 노선 일치")
             lastGoodFix = loc
             publish(Signal.GOOD)
         } else {
+            log.record("GPS", "$accuracy · 노선 이탈")
             publish(Signal.WEAK)
         }
     }
@@ -140,6 +149,13 @@ class TripService : LifecycleService() {
         if (t !== tracker || p !== plan) return
         val current = observation.context
         if (rt != null) {
+            val position = observation.index?.let { p.stops.getOrNull(it)?.name } ?: "미확인"
+            val vehicle = rt.vehicle ?: "미확정"
+            val change = if (rt.vehicle != progress.vehicle) "${progress.vehicle ?: "미확정"} → $vehicle" else vehicle
+            val gps = if (lastGoodFix == null && progress.lastFixAt == null) "GPS 미수신"
+                else "GPS ${current.sinceFixMs / 1000}초 전"
+            log.record("실시간", "${rt.diagnostic} · 차량 $change · $position · " +
+                "$gps · ${if (current.gpsFresh) "GPS 우선" else "실시간 보완 시도"}")
             val observedAt = when {
                 rt.vehicle == null -> null
                 observation.index != null || rt.vehicle != progress.vehicle -> System.currentTimeMillis()
@@ -173,8 +189,18 @@ class TripService : LifecycleService() {
             alarmRinging = prev?.alarmRinging == true && AlarmPlayer.isPlaying,
             arrived = t.lastPassed >= p.destIndex,
         )
+        if (restoring || prev?.signal != signal || prev.lastPassed != t.lastPassed) {
+            val source = when (signal) {
+                Signal.GOOD -> "GPS 수신"
+                Signal.WEAK -> "위치 수신 약함"
+                Signal.LOST -> "위치 확인 불가"
+                Signal.REALTIME -> "실시간 운행 정보"
+            }
+            log.record("진행", "${status.lastStop.name} · ${status.remaining}정거장 남음 · $source")
+        }
         val duration = p.alarm.durationMin * 60_000L
         val now = System.currentTimeMillis()
+        val savedAlarm = progress.alarmFired
         val playMs = progress.playbackMs(restoring, status.remaining <= p.alarm.stopsBefore, now, duration)
         progress = progress.copy(lastPassed = t.lastPassed, lastFixAt = lastGoodFix?.time ?: progress.lastFixAt)
         if (playMs != null) {
@@ -186,7 +212,11 @@ class TripService : LifecycleService() {
         }
         saveProgress()
         TripStore.set(status)
-        if (playMs != null) fireAlarm(status, playMs)
+        if (playMs != null) {
+            log.record(if (restoring && savedAlarm) "알람 복원" else "알람 발동",
+                "${status.remaining}정거장 남음 · ${p.alarm.mode.label} · ${playMs}ms")
+            fireAlarm(status, playMs)
+        }
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_TRIP, Notifications.trip(this, status))
     }
 
@@ -207,11 +237,12 @@ class TripService : LifecycleService() {
     private fun fireAlarm(status: TripStatus, durationMs: Long) {
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_ALARM, Notifications.alarm(this, status))
         AlarmPlayer.start(this, status.plan.alarm.mode, durationMs) {
-            // 지정 시간이 지났거나 사용자가 껐습니다.
+            if (!progress.alarmDone) log.record("알람 종료", "재생 시간 만료")
             markAlarmDone()
             getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
             TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
         }
+        if (!AlarmPlayer.isPlaying) log.record("알람 오류", "소리·진동 재생 시작 실패")
     }
 
     private fun markAlarmDone() {
@@ -220,7 +251,10 @@ class TripService : LifecycleService() {
     }
 
     private fun stopAlarm() {
-        if (progress.alarmFired) markAlarmDone()
+        if (progress.alarmFired && !progress.alarmDone) {
+            log.record("알람 종료", "사용자 정지")
+            markAlarmDone()
+        }
         AlarmPlayer.stop()
         getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
         TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
@@ -230,6 +264,7 @@ class TripService : LifecycleService() {
         stopAlarm()
         fused.removeLocationUpdates(callback)
         watchdog?.cancel()
+        log.record("탑승 종료", plan?.routeName.orEmpty())
         TripStore.savePlan(this, null)
         TripStore.set(null)
         plan = null
@@ -239,6 +274,7 @@ class TripService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        if (plan != null) log.record("서비스 종료", "탑승 상태 저장됨")
         fused.removeLocationUpdates(callback)
         super.onDestroy()
     }
