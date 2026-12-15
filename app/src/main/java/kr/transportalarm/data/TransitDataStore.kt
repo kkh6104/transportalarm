@@ -26,6 +26,7 @@ object TransitDataStore {
     private const val K_PENDING = "pending"
     private const val K_PENDING_VERSION = "pending_version"
     private const val K_LAST_CHECK = "last_check"
+    private const val K_LAST_CHECK_APP = "last_check_app"
     private const val CHECK_INTERVAL_MS = 20 * 60 * 60 * 1000L
 
     sealed interface Result {
@@ -68,12 +69,14 @@ object TransitDataStore {
         withContext(Dispatchers.IO) {
             val p = prefs(c)
             val now = System.currentTimeMillis()
-            if (!force && now - p.getLong(K_LAST_CHECK, 0) < CHECK_INTERVAL_MS) return@withContext Result.Skipped
+            // 앱이 업데이트되면(형식이 달라 못 받던 데이터를 이제 받을 수 있으므로) 바로 다시 확인합니다.
+            val sameApp = p.getInt(K_LAST_CHECK_APP, -1) == BuildConfig.VERSION_CODE
+            if (!force && sameApp && now - p.getLong(K_LAST_CHECK, 0) < CHECK_INTERVAL_MS) return@withContext Result.Skipped
             runCatching {
                 val manifest = JSONObject(httpText(BuildConfig.TRANSIT_DATA_URL + "transit-data.json"))
                 // 확인 시각은 결론이 난 경우(최신, 형식 다름, 내려받기 성공)에만 남깁니다.
                 // 내려받기가 실패하면 다음 실행 때 다시 시도합니다.
-                fun checked() = p.edit().putLong(K_LAST_CHECK, now).apply()
+                fun checked() = p.edit().putLong(K_LAST_CHECK, now).putInt(K_LAST_CHECK_APP, BuildConfig.VERSION_CODE).apply()
 
                 val version = manifest.getLong("version")
                 val known = maxOf(currentVersion, p.getLong(K_ACTIVE_VERSION, 0), p.getLong(K_PENDING_VERSION, 0))

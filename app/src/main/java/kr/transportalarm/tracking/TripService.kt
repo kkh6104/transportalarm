@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kr.transportalarm.alarm.AlarmPlayer
 import kr.transportalarm.alarm.Notifications
+import kr.transportalarm.realtime.RealtimeContext
 import kr.transportalarm.realtime.RealtimeSource
 
 /**
@@ -35,8 +36,9 @@ class TripService : LifecycleService() {
     private var plan: TripPlan? = null
     private var realtime: RealtimeSource? = null
     private var lastGoodFix: Location? = null
-    private var alarmFired = false
-    private var savedProgress: TripStore.Progress? = null
+    private var progress = TripProgress(0)
+    private var savedProgress: TripProgress? = null
+    private var savedAt = 0L
     private var watchdog: Job? = null
 
     private val callback = object : LocationCallback() {
@@ -48,7 +50,12 @@ class TripService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_STOP_ALARM -> { stopAlarm(); return START_STICKY }
+            ACTION_STOP_ALARM -> {
+                // 프로세스가 다시 시작된 직후 "알람 끄기"를 누른 경우: 추적은 이어 가고 알람은 다시 울리지 않습니다.
+                if (plan == null) TripStore.loadPlan(this)?.let { startInForeground(); begin(it, alarmStopped = true) }
+                stopAlarm()
+                return START_STICKY
+            }
             ACTION_STOP_TRIP -> { endTrip(); return START_NOT_STICKY }
         }
         val p = TripStore.loadPlan(this) ?: run { stopSelf(); return START_NOT_STICKY }
@@ -63,15 +70,25 @@ class TripService : LifecycleService() {
     }
 
     @SuppressLint("MissingPermission") // 탑승 시작 전에 권한을 확인합니다.
-    private fun begin(p: TripPlan) {
+    private fun begin(p: TripPlan, alarmStopped: Boolean = false) {
         plan = p
         val saved = TripStore.loadProgress(this, p)
-        tracker = ProgressTracker(p.stops, saved?.lastPassed ?: 0)
-        realtime = RealtimeSource.forPlan(p)
-        alarmFired = saved?.alarmFired ?: false
+        progress = (saved ?: TripProgress(0)).let { if (alarmStopped && it.alarmFired) it.copy(alarmDone = true) else it }
         savedProgress = saved
+        tracker = ProgressTracker(p.stops, progress.lastPassed)
+        realtime = RealtimeSource.forPlan(p)?.also { it.vehicle = progress.vehicle }
         lastGoodFix = null
         publish(Signal.LOST)
+        // 알람이 울리던 중(또는 울리기 직전)에 프로세스가 끝났으면 남은 시간만큼 다시 울립니다.
+        progress.alarmRemainingMs(System.currentTimeMillis(), p.alarm.durationMin * 60_000L)?.let { left ->
+            TripStore.status.value?.let { st ->
+                val ringing = st.copy(alarmRinging = true)
+                TripStore.set(ringing)
+                fireAlarm(ringing, left)
+            }
+        } ?: run {
+            if (progress.alarmFired && !progress.alarmDone) updateProgress { it.copy(alarmDone = true) }
+        }
 
         val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000)
             .setMinUpdateIntervalMillis(2_000)
@@ -106,10 +123,17 @@ class TripService : LifecycleService() {
     /** 일정 시간 위치를 못 받으면 실시간 운행 정보로 보완합니다(지하 구간 등). */
     private suspend fun checkSignal() {
         val t = tracker ?: return
-        val age = lastGoodFix?.let { System.currentTimeMillis() - it.time } ?: Long.MAX_VALUE
-        if (age < STALE_MS) return
+        val p = plan ?: return
+        val fixAt = lastGoodFix?.time ?: progress.lastFixAt ?: p.startedAt
+        val age = (System.currentTimeMillis() - fixAt).coerceAtLeast(0)
+        val fresh = lastGoodFix != null && age < STALE_MS
+        // GPS 가 잡히는 동안에도 조회해 내가 탄 차량을 미리 찾아 둡니다.
         val rt = realtime
-        val idx = rt?.locate(t.lastPassed, lastGoodFix?.latitude, lastGoodFix?.longitude)
+        val idx = rt?.poll(
+            RealtimeContext(t.lastPassed, fresh, age, lastGoodFix?.latitude, lastGoodFix?.longitude)
+        )
+        if (rt != null && rt.vehicle != progress.vehicle) updateProgress { it.copy(vehicle = rt.vehicle) }
+        if (fresh) return
         if (idx != null) {
             t.advanceTo(idx)
             publish(Signal.REALTIME)
@@ -128,39 +152,52 @@ class TripService : LifecycleService() {
             signal = signal,
             lastFixAt = lastGoodFix?.time,
             lastFixAccuracyM = lastGoodFix?.accuracy,
-            alarmFired = alarmFired,
+            alarmFired = progress.alarmFired,
             alarmRinging = prev?.alarmRinging == true && AlarmPlayer.isPlaying,
             arrived = t.lastPassed >= p.destIndex,
         )
-        if (!alarmFired && status.remaining <= p.alarm.stopsBefore) {
-            alarmFired = true
-            saveProgress(p, t.lastPassed)
+        if (!progress.alarmFired && status.remaining <= p.alarm.stopsBefore) {
+            // 재생 전에 시작 시각을 남겨, 그 사이 프로세스가 끝나도 복원 후 이어서 울리게 합니다.
+            updateProgress {
+                it.copy(lastPassed = t.lastPassed, alarmFired = true, alarmStartedAt = System.currentTimeMillis(), alarmDone = false)
+            }
             status = status.copy(alarmFired = true, alarmRinging = true)
             TripStore.set(status)
-            fireAlarm(status)
+            fireAlarm(status, p.alarm.durationMin * 60_000L)
         } else {
-            saveProgress(p, t.lastPassed)
+            updateProgress { it.copy(lastPassed = t.lastPassed, lastFixAt = lastGoodFix?.time ?: it.lastFixAt) }
             TripStore.set(status)
         }
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_TRIP, Notifications.trip(this, status))
     }
 
-    private fun saveProgress(p: TripPlan, lastPassed: Int) {
-        val now = TripStore.Progress(lastPassed, alarmFired)
-        if (now == savedProgress) return
-        TripStore.saveProgress(this, p, now)
-        savedProgress = now
+    /**
+     * 진행 상태를 바꾸고 저장합니다. 마지막 GPS 시각만 바뀐 경우는 30초에 한 번만 기록합니다.
+     */
+    private fun updateProgress(change: (TripProgress) -> TripProgress) {
+        val p = plan ?: return
+        progress = change(progress)
+        val now = System.currentTimeMillis()
+        val prev = savedProgress
+        if (prev == progress) return
+        if (prev != null && prev.copy(lastFixAt = progress.lastFixAt) == progress && now - savedAt < SAVE_FIX_EVERY_MS) return
+        TripStore.saveProgress(this, p, progress)
+        savedProgress = progress
+        savedAt = now
     }
 
-    private fun fireAlarm(status: TripStatus) {
+    private fun fireAlarm(status: TripStatus, durationMs: Long) {
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_ALARM, Notifications.alarm(this, status))
-        AlarmPlayer.start(this, status.plan.alarm.mode, status.plan.alarm.durationMin * 60_000L) {
+        AlarmPlayer.start(this, status.plan.alarm.mode, durationMs) {
+            // 지정 시간이 지났거나 사용자가 껐습니다.
+            updateProgress { it.copy(alarmDone = true) }
             getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
             TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
         }
     }
 
     private fun stopAlarm() {
+        if (progress.alarmFired) updateProgress { it.copy(alarmDone = true) }
         AlarmPlayer.stop()
         getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
         TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
@@ -190,6 +227,7 @@ class TripService : LifecycleService() {
         private const val STALE_MS = 45_000L
         private const val LOST_MS = 120_000L
         private const val REALTIME_POLL_MS = 20_000L
+        private const val SAVE_FIX_EVERY_MS = 30_000L
 
         fun start(context: Context, plan: TripPlan) {
             TripStore.savePlan(context, plan)

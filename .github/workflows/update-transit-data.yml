@@ -82,13 +82,18 @@ jobs:
 
       - name: 바뀐 경우에만 Releases 에 올리기
         if: ${{ steps.build.outputs.complete == 'true' }}
+        env:
+          ALLOW_SHRINK: ${{ inputs.allow_shrink }}
         run: |
           new_hash=$(python -c "import json;print(json.load(open('out/transit-data.json'))['content_hash'])")
           old_hash=""
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            if gh release download "$RELEASE_TAG" -p transit-data.json -D prev 2>/dev/null; then
-              old_hash=$(python -c "import json;print(json.load(open('prev/transit-data.json')).get('content_hash',''))")
+            # 릴리스가 있는데 지난 버전 정보를 못 받으면 비교할 수 없으므로 멈춥니다.
+            if ! gh release download "$RELEASE_TAG" -p transit-data.json -D prev; then
+              echo "**지난 배포의 transit-data.json 을 받지 못해 올리지 않았습니다.** 다시 실행해 주세요." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
             fi
+            old_hash=$(python -c "import json;print(json.load(open('prev/transit-data.json')).get('content_hash',''))")
           else
             gh release create "$RELEASE_TAG" --title "노선 데이터" \
               --notes "앱이 내려받는 서울 버스·지하철 노선 데이터입니다. 매월 자동으로 갱신됩니다." --latest=false
@@ -97,20 +102,9 @@ jobs:
             echo "노선 데이터가 지난번과 같아 올리지 않았습니다." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # API 오류 등으로 일부만 받은 데이터가 배포되지 않도록, 지난번보다 크게 줄었으면 멈춥니다.
-          if [ -f prev/transit-data.json ] && [ "${{ inputs.allow_shrink }}" != "true" ]; then
-            python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json, sys
-          new = json.load(open("out/transit-data.json"))
-          old = json.load(open("prev/transit-data.json"))
-          bad = [k for k in ("routes", "patterns", "stops") if old.get(k) and new.get(k, 0) < old[k] * 0.9]
-          for k in ("routes", "patterns", "stops"):
-              print(f"- {k}: {old.get(k)} → {new.get(k)}")
-          if bad:
-              print(f"**{', '.join(bad)} 수가 지난번보다 10% 넘게 줄어 올리지 않았습니다.** "
-                    "원인을 확인한 뒤 allow_shrink 를 켜고 다시 실행하세요.")
-              sys.exit(1)
-          PY
+          # API 오류 등으로 일부만 받은 데이터가 배포되지 않도록, 지난번보다 크게 줄었으면 멈춥니다(교통수단별로도 비교).
+          if [ -f prev/transit-data.json ] && [ "$ALLOW_SHRINK" != "true" ]; then
+            python tools/compare_manifest.py prev/transit-data.json out/transit-data.json >> "$GITHUB_STEP_SUMMARY"
           fi
           # DB 를 먼저 올리고 버전 정보를 나중에 올려, 앱이 새 버전을 보면 DB 도 이미 있게 합니다.
           gh release upload "$RELEASE_TAG" out/transit.db --clobber

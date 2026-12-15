@@ -402,6 +402,39 @@ def collect_subway(key, calls, coords_csv=None):
 
 # ───────────────────────── DB 쓰기 ─────────────────────────
 
+# --require-all 일 때 교통수단별 최소 규모. 이보다 작으면 일부만 받은 데이터로 보고 DB 를 만들지 않습니다.
+# (2026-12 기준 지하철 24개 노선·2,014개 경로 정류장, 서울 버스 노선 약 1,300개)
+MIN_COUNTS = {
+    "BUS": {"routes": 500, "stops": 20000},
+    "SUBWAY": {"routes": 20, "stops": 1500},
+}
+
+
+def type_counts(routes, patterns):
+    """교통수단(BUS/SUBWAY)별 노선·경로·경로 정류장 수."""
+    kind = {r[0]: r[1] for r in routes}
+    out = {}
+    for r in routes:
+        out.setdefault(r[1], {"routes": 0, "patterns": 0, "stops": 0})["routes"] += 1
+    for rid, _, _, stops in patterns:
+        c = out.setdefault(kind.get(rid, "?"), {"routes": 0, "patterns": 0, "stops": 0})
+        c["patterns"] += 1
+        c["stops"] += len(stops)
+    return out
+
+
+def check_minimums(routes, patterns):
+    """교통수단마다 최소 규모를 넘는지 확인하고, 모자란 항목 설명 목록을 돌려줍니다."""
+    counts = type_counts(routes, patterns)
+    bad = []
+    for kind, mins in MIN_COUNTS.items():
+        c = counts.get(kind, {})
+        for k, v in mins.items():
+            if c.get(k, 0) < v:
+                bad.append(f"{kind} {k} {c.get(k, 0)} < {v}")
+    return bad
+
+
 def content_hash(routes, patterns):
     """노선·경로·정류장 내용만으로 만든 해시. 내용이 같으면 새로 배포하지 않는 데 씁니다."""
     h = hashlib.sha256()
@@ -473,6 +506,7 @@ def write_db(routes, patterns, sources, manifest=None):
             "routes": len(routes),
             "patterns": len(patterns),
             "stops": n_stops,
+            "by_type": type_counts(routes, patterns),
         }
         with open(manifest, "w", encoding="utf-8") as f:
             json.dump(info, f, ensure_ascii=False, indent=2)
@@ -532,10 +566,9 @@ def main():
     if not routes:
         sys.exit("받은 노선이 없습니다.")
     if a.require_all:
-        kinds = {r[1] for r in routes}
-        missing = [k for k in ("BUS", "SUBWAY") if k not in kinds]
-        if missing:
-            sys.exit(f"--require-all: {', '.join(missing)} 노선이 비어 있어 DB 를 만들지 않습니다.")
+        bad = check_minimums(routes, patterns)
+        if bad:
+            sys.exit("--require-all: 받은 데이터가 최소 규모보다 작아 DB 를 만들지 않습니다.\n  " + "\n  ".join(bad))
     check_gaps(patterns)
     write_db(routes, patterns, "; ".join(sources), a.manifest)
 

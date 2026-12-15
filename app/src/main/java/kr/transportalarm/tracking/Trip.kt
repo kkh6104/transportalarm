@@ -91,28 +91,59 @@ object TripStore {
         }.apply()
     }
 
-    /** 진행 위치와 알람 발동 여부. 서비스가 다시 시작돼도 처음부터 세거나 알람을 다시 울리지 않게 합니다. */
-    data class Progress(val lastPassed: Int, val alarmFired: Boolean)
+    fun loadPlan(context: Context): TripPlan? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("plan", null)
+            ?.let { runCatching { TripPlan.fromJson(it) }.getOrNull() }
 
-    fun saveProgress(context: Context, plan: TripPlan, progress: Progress) {
-        val json = JSONObject().put("startedAt", plan.startedAt)
+    fun saveProgress(context: Context, plan: TripPlan, progress: TripProgress) {
+        val o = JSONObject().put("startedAt", plan.startedAt)
             .put("lastPassed", progress.lastPassed).put("alarmFired", progress.alarmFired)
+            .put("alarmDone", progress.alarmDone)
+        progress.alarmStartedAt?.let { o.put("alarmStartedAt", it) }
+        progress.vehicle?.let { o.put("vehicle", it) }
+        progress.lastFixAt?.let { o.put("lastFixAt", it) }
         // 알람 발동 직후 프로세스가 죽어도 남도록 바로 기록합니다.
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("progress", json.toString()).commit()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("progress", o.toString()).commit()
     }
 
-    fun loadProgress(context: Context, plan: TripPlan): Progress? =
+    fun loadProgress(context: Context, plan: TripPlan): TripProgress? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("progress", null)?.let {
             runCatching {
                 val o = JSONObject(it)
                 if (o.getLong("startedAt") != plan.startedAt) null
-                else Progress(o.getInt("lastPassed").coerceIn(0, plan.stops.size - 1), o.getBoolean("alarmFired"))
+                else TripProgress(
+                    lastPassed = o.getInt("lastPassed").coerceIn(0, plan.stops.size - 1),
+                    alarmFired = o.getBoolean("alarmFired"),
+                    alarmStartedAt = if (o.has("alarmStartedAt")) o.getLong("alarmStartedAt") else null,
+                    alarmDone = o.optBoolean("alarmDone", o.getBoolean("alarmFired")),
+                    vehicle = o.optString("vehicle").ifBlank { null },
+                    lastFixAt = if (o.has("lastFixAt")) o.getLong("lastFixAt") else null,
+                )
             }.getOrNull()
         }
+}
 
-    fun loadPlan(context: Context): TripPlan? =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("plan", null)
-            ?.let { runCatching { TripPlan.fromJson(it) }.getOrNull() }
+/**
+ * 서비스가 다시 시작돼도 이어 가기 위해 저장하는 탑승 진행 상태.
+ * @param alarmStartedAt 알람을 울리기 시작한 시각. 재생 전에 기록합니다.
+ * @param alarmDone 알람이 끝났는지(사용자가 껐거나 지정 시간이 지남)
+ * @param vehicle 실시간 정보로 확정한 차량(버스 차량 ID, 열차 번호)
+ * @param lastFixAt 마지막으로 GPS 로 노선 위를 확인한 시각
+ */
+data class TripProgress(
+    val lastPassed: Int,
+    val alarmFired: Boolean = false,
+    val alarmStartedAt: Long? = null,
+    val alarmDone: Boolean = false,
+    val vehicle: String? = null,
+    val lastFixAt: Long? = null,
+) {
+    /** 복원했을 때 알람을 이어서 울려야 하면 남은 시간(ms), 아니면 null */
+    fun alarmRemainingMs(now: Long, durationMs: Long): Long? {
+        if (!alarmFired || alarmDone) return null
+        val start = alarmStartedAt ?: return durationMs // 시작 시각을 남기기 전에 멈췄으면 처음부터
+        return (start + durationMs - now).takeIf { it > 0 }
+    }
 }
 
 /** 마지막으로 쓴 알람 설정을 기억합니다. */
