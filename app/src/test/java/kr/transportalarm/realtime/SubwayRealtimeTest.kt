@@ -115,4 +115,31 @@ class SubwayRealtimeTest {
         rt.select(mapOf("A" to fwd("마")), gps(0))
         assertNull(rt.vehicle)
     }
+
+    @Test fun confirmedTrainCanCrossFourStopsAfterNetworkGap() {
+        val rt = SubwayRealtime(plan(), "")
+        rt.select(mapOf("A" to fwd("가")), gps(0))
+        rt.select(mapOf("A" to fwd("나")), gps(1))
+        val ctx = blind(1, 5.0).copy(sinceVehicleMs = 300_000)
+        assertEquals(5, rt.select(mapOf("A" to fwd("바")), ctx))
+    }
+
+    @Test fun restoredVehicleCannotJumpAndCanBeReacquired() {
+        val rt = SubwayRealtime(plan(), "")
+        rt.vehicle = "A"
+        assertNull(rt.select(mapOf("A" to fwd("카")), blind(1)))
+        assertNull(rt.vehicle)
+        rt.select(mapOf("A" to fwd("나")), blind(1))
+        rt.select(mapOf("A" to fwd("다")), blind(1, 2.0))
+        assertEquals(3, rt.select(mapOf("A" to fwd("라")), blind(1, 3.0)))
+    }
+
+    @Test fun unknownDirectionCannotConfirmAndLearnedDirectionSurvivesMissingTerminal() {
+        val rt = SubwayRealtime(plan(), "")
+        for (name in names.take(3)) assertNull(rt.select(mapOf("X" to back(name)), blind(0)))
+        rt.select(mapOf("A" to fwd("가")), gps(0))
+        rt.select(mapOf("A" to fwd("나")), gps(1))
+        assertNull(rt.select(mapOf("A" to back("다")), blind(1)))
+        assertNull(rt.vehicle)
+    }
 }

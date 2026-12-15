@@ -1,5 +1,9 @@
 """배포 전 검사 테스트:  python -m unittest discover -s tools/tests"""
+import json
 import os
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 import sys
 import unittest
 
@@ -21,6 +25,18 @@ def dataset(bus_routes, bus_stops_each, sub_routes, sub_stops_each):
         routes.append((f"S{i}", "SUBWAY", f"{i}호선", ""))
         patterns.append((f"S{i}", "a", 0, stops(sub_stops_each)))
     return routes, patterns
+
+
+class DirectionTest(unittest.TestCase):
+    def test_line2_station_order(self):
+        names = ["시청", "을지로입구", "을지로3가", "충정로"]
+        stations = [dict(STATION_CD=c, FR_CODE=c, STATION_NM=n, LINE_NUM="2호선")
+                    for c, n in zip(["201", "202", "203", "243"], names)]
+        coords = [dict(BLDN_NM=n, ROUTE="2호선", LAT=37.5, LOT=127) for n in names]
+        with patch.object(b, "seoul_rows", side_effect=[stations, coords]):
+            _, patterns = b.collect_subway("fixture", {})
+        next_stop = {direction: stops[1]["name"] for _, direction, _, stops in patterns}
+        self.assertEqual(next_stop, {"내선순환": "을지로입구", "외선순환": "충정로"})
 
 
 class MinimumTest(unittest.TestCase):
@@ -53,6 +69,21 @@ class CompareTest(unittest.TestCase):
         bad = cm.problems(old, new)
         self.assertTrue(any(x.startswith("SUBWAY routes") for x in bad), bad)
         self.assertFalse(any(not x.startswith("SUBWAY") for x in bad), bad)
+
+    def test_legacy_db_recovers_per_type_drop_and_rejects_bad_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "transit.db"
+            manifest = db.with_name("transit-data.json")
+            new = db.with_name("new.json")
+            with patch.object(b, "OUT", str(db)):
+                b.write_db(*dataset(10, 100, 5, 5), "fixture", str(manifest))
+            old = json.loads(manifest.read_text(encoding="utf8"))
+            old.pop("by_type")
+            manifest.write_text(json.dumps(old), encoding="utf8")
+            new.write_text(json.dumps(self.manifest(10, 100, 4, 5)), encoding="utf8")
+            self.assertEqual(cm.main(["compare", manifest, new]), 1)
+            with self.assertRaises(ValueError):
+                cm.legacy_counts(dict(old, sha256="bad"), db)
 
     def test_total_drop_without_by_type(self):
         self.assertTrue(cm.problems({"routes": 100}, {"routes": 80}))

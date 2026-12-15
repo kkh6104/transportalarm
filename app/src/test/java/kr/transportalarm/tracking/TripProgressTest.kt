@@ -27,4 +27,12 @@ class TripProgressTest {
         assertNull(TripProgress(3, alarmFired = true, alarmStartedAt = 0, alarmDone = true).alarmRemainingMs(1_000, minute))
         assertNull(TripProgress(3, alarmFired = true, alarmStartedAt = 0).alarmRemainingMs(2 * minute, minute))
     }
+
+    @Test fun immediateAlarmStartsOnceAndOnlyRestoresWhenInterrupted() {
+        assertEquals(minute, TripProgress(0).playbackMs(true, true, 1000, minute))
+        val ringing = TripProgress(0, alarmFired = true, alarmStartedAt = 1000)
+        assertNull(ringing.playbackMs(false, true, 2000, minute))
+        assertEquals(59_000L, ringing.playbackMs(true, true, 2000, minute))
+        assertNull(ringing.copy(alarmDone = true).playbackMs(true, true, 2000, minute))
+    }
 }

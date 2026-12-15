@@ -24,6 +24,7 @@ import kr.transportalarm.alarm.AlarmPlayer
 import kr.transportalarm.alarm.Notifications
 import kr.transportalarm.realtime.RealtimeContext
 import kr.transportalarm.realtime.RealtimeSource
+import kr.transportalarm.realtime.SubwayRealtime
 
 /**
  * 탑승 중에만 도는 포그라운드 서비스. 화면이 꺼져도 위치를 받아 남은 정거장을 갱신하고,
@@ -76,19 +77,12 @@ class TripService : LifecycleService() {
         progress = (saved ?: TripProgress(0)).let { if (alarmStopped && it.alarmFired) it.copy(alarmDone = true) else it }
         savedProgress = saved
         tracker = ProgressTracker(p.stops, progress.lastPassed)
-        realtime = RealtimeSource.forPlan(p)?.also { it.vehicle = progress.vehicle }
-        lastGoodFix = null
-        publish(Signal.LOST)
-        // 알람이 울리던 중(또는 울리기 직전)에 프로세스가 끝났으면 남은 시간만큼 다시 울립니다.
-        progress.alarmRemainingMs(System.currentTimeMillis(), p.alarm.durationMin * 60_000L)?.let { left ->
-            TripStore.status.value?.let { st ->
-                val ringing = st.copy(alarmRinging = true)
-                TripStore.set(ringing)
-                fireAlarm(ringing, left)
-            }
-        } ?: run {
-            if (progress.alarmFired && !progress.alarmDone) updateProgress { it.copy(alarmDone = true) }
+        realtime = RealtimeSource.forPlan(p)?.also {
+            it.vehicle = progress.vehicle
+            if (it is SubwayRealtime) it.learnedUpdn = progress.updn
         }
+        lastGoodFix = null
+        publish(Signal.LOST, restoring = true)
 
         val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000)
             .setMinUpdateIntervalMillis(2_000)
@@ -120,29 +114,50 @@ class TripService : LifecycleService() {
         }
     }
 
-    /** 일정 시간 위치를 못 받으면 실시간 운행 정보로 보완합니다(지하 구간 등). */
+    private fun realtimeContext(t: ProgressTracker, p: TripPlan): RealtimeContext {
+        val now = System.currentTimeMillis()
+        val fix = lastGoodFix
+        val age = (now - (fix?.time ?: progress.lastFixAt ?: p.startedAt)).coerceAtLeast(0)
+        return RealtimeContext(
+            t.lastPassed, fix != null && age < STALE_MS, age, fix?.latitude, fix?.longitude,
+            sinceVehicleMs = progress.vehicleAt?.let { (now - it).coerceIn(0, age) } ?: 0L,
+        )
+    }
+
     private suspend fun checkSignal() {
         val t = tracker ?: return
         val p = plan ?: return
-        val fixAt = lastGoodFix?.time ?: progress.lastFixAt ?: p.startedAt
-        val age = (System.currentTimeMillis() - fixAt).coerceAtLeast(0)
-        val fresh = lastGoodFix != null && age < STALE_MS
-        // GPS 가 잡히는 동안에도 조회해 내가 탄 차량을 미리 찾아 둡니다.
         val rt = realtime
-        val idx = rt?.poll(
-            RealtimeContext(t.lastPassed, fresh, age, lastGoodFix?.latitude, lastGoodFix?.longitude)
-        )
-        if (rt != null && rt.vehicle != progress.vehicle) updateProgress { it.copy(vehicle = rt.vehicle) }
-        if (fresh) return
+        val before = realtimeContext(t, p)
+        val lastVehicleAt = progress.vehicleAt
+        if (before.gpsFresh && rt?.vehicle != null && lastVehicleAt != null &&
+            System.currentTimeMillis() - lastVehicleAt in 0L until CONFIRMED_POLL_MS) return
+
+        // HTTP 요청 중에도 GPS가 갱신되므로 응답 처리 시점의 위치로 차량을 대조합니다.
+        val idx = rt?.poll { realtimeContext(t, p) }
+        if (t !== tracker || p !== plan) return
+        val current = realtimeContext(t, p)
+        if (rt != null) {
+            val observedAt = when {
+                rt.vehicle == null -> null
+                idx != null || rt.vehicle != progress.vehicle -> System.currentTimeMillis()
+                else -> progress.vehicleAt
+            }
+            progress = progress.copy(vehicle = rt.vehicle, vehicleAt = observedAt, updn = (rt as? SubwayRealtime)?.learnedUpdn)
+        }
+        if (current.gpsFresh) {
+            saveProgress()
+            return
+        }
         if (idx != null) {
             t.advanceTo(idx)
             publish(Signal.REALTIME)
         } else {
-            publish(if (age < LOST_MS) Signal.WEAK else Signal.LOST)
+            publish(if (current.sinceFixMs < LOST_MS) Signal.WEAK else Signal.LOST)
         }
     }
 
-    private fun publish(signal: Signal) {
+    private fun publish(signal: Signal, restoring: Boolean = false) {
         val p = plan ?: return
         val t = tracker ?: return
         val prev = TripStore.status.value
@@ -156,27 +171,28 @@ class TripService : LifecycleService() {
             alarmRinging = prev?.alarmRinging == true && AlarmPlayer.isPlaying,
             arrived = t.lastPassed >= p.destIndex,
         )
-        if (!progress.alarmFired && status.remaining <= p.alarm.stopsBefore) {
-            // 재생 전에 시작 시각을 남겨, 그 사이 프로세스가 끝나도 복원 후 이어서 울리게 합니다.
-            updateProgress {
-                it.copy(lastPassed = t.lastPassed, alarmFired = true, alarmStartedAt = System.currentTimeMillis(), alarmDone = false)
-            }
+        val duration = p.alarm.durationMin * 60_000L
+        val now = System.currentTimeMillis()
+        val playMs = progress.playbackMs(restoring, status.remaining <= p.alarm.stopsBefore, now, duration)
+        progress = progress.copy(lastPassed = t.lastPassed, lastFixAt = lastGoodFix?.time ?: progress.lastFixAt)
+        if (playMs != null) {
+            progress = progress.copy(alarmFired = true, alarmStartedAt = progress.alarmStartedAt ?: now)
             status = status.copy(alarmFired = true, alarmRinging = true)
-            TripStore.set(status)
-            fireAlarm(status, p.alarm.durationMin * 60_000L)
-        } else {
-            updateProgress { it.copy(lastPassed = t.lastPassed, lastFixAt = lastGoodFix?.time ?: it.lastFixAt) }
-            TripStore.set(status)
+        } else if (restoring && progress.alarmFired) {
+            progress = progress.copy(alarmDone = true)
+            getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
         }
+        saveProgress()
+        TripStore.set(status)
+        if (playMs != null) fireAlarm(status, playMs)
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_TRIP, Notifications.trip(this, status))
     }
 
     /**
      * 진행 상태를 바꾸고 저장합니다. 마지막 GPS 시각만 바뀐 경우는 30초에 한 번만 기록합니다.
      */
-    private fun updateProgress(change: (TripProgress) -> TripProgress) {
+    private fun saveProgress() {
         val p = plan ?: return
-        progress = change(progress)
         val now = System.currentTimeMillis()
         val prev = savedProgress
         if (prev == progress) return
@@ -190,14 +206,19 @@ class TripService : LifecycleService() {
         getSystemService(NotificationManager::class.java).notify(Notifications.ID_ALARM, Notifications.alarm(this, status))
         AlarmPlayer.start(this, status.plan.alarm.mode, durationMs) {
             // 지정 시간이 지났거나 사용자가 껐습니다.
-            updateProgress { it.copy(alarmDone = true) }
+            markAlarmDone()
             getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
             TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
         }
     }
 
+    private fun markAlarmDone() {
+        progress = progress.copy(alarmDone = true)
+        saveProgress()
+    }
+
     private fun stopAlarm() {
-        if (progress.alarmFired) updateProgress { it.copy(alarmDone = true) }
+        if (progress.alarmFired) markAlarmDone()
         AlarmPlayer.stop()
         getSystemService(NotificationManager::class.java).cancel(Notifications.ID_ALARM)
         TripStore.status.value?.let { TripStore.set(it.copy(alarmRinging = false)) }
@@ -227,6 +248,7 @@ class TripService : LifecycleService() {
         private const val STALE_MS = 45_000L
         private const val LOST_MS = 120_000L
         private const val REALTIME_POLL_MS = 20_000L
+        private const val CONFIRMED_POLL_MS = 60_000L
         private const val SAVE_FIX_EVERY_MS = 30_000L
 
         fun start(context: Context, plan: TripPlan) {

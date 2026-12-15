@@ -344,8 +344,8 @@ def collect_subway(key, calls, coords_csv=None):
         circular = line == "2호선"
         out_routes.append((rid, "SUBWAY", line, "지하철 · 서울교통공사"))
         if circular:
-            out_patterns.append((rid, "외선순환", 1, main))
-            out_patterns.append((rid, "내선순환", 1, main[:1] + main[:0:-1]))
+            out_patterns.append((rid, "내선순환", 1, main))
+            out_patterns.append((rid, "외선순환", 1, main[:1] + main[:0:-1]))
         else:
             out_patterns.append((rid, f"{main[-1]['name']} 방면", 0, main))
             out_patterns.append((rid, f"{main[0]['name']} 방면", 0, main[::-1]))
@@ -486,6 +486,7 @@ def write_db(routes, patterns, sources, manifest=None):
         ("version", version),
         ("content_hash", chash),
         ("sources", sources),
+        ("line2_direction_fixed", "1"),
     ])
     con.commit()
     con.execute("VACUUM")

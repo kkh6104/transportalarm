@@ -104,6 +104,9 @@ jobs:
           fi
           # API 오류 등으로 일부만 받은 데이터가 배포되지 않도록, 지난번보다 크게 줄었으면 멈춥니다(교통수단별로도 비교).
           if [ -f prev/transit-data.json ] && [ "$ALLOW_SHRINK" != "true" ]; then
+            if jq -e '.by_type == null or .by_type == {}' prev/transit-data.json >/dev/null; then
+              gh release download "$RELEASE_TAG" -p transit.db -D prev
+            fi
             python tools/compare_manifest.py prev/transit-data.json out/transit-data.json >> "$GITHUB_STEP_SUMMARY"
           fi
           # DB 를 먼저 올리고 버전 정보를 나중에 올려, 앱이 새 버전을 보면 DB 도 이미 있게 합니다.

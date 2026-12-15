@@ -21,6 +21,14 @@ data class PatternWithRoute(
     val circular: Int,
 )
 
+// 이전 DB는 2호선 본선의 내·외선 이름을 반대로 저장했습니다.
+private const val PATTERN_QUERY = """SELECT p.id AS pattern_id, r.id AS route_id, r.type, r.name AS route_name, r.detail,
+                  CASE WHEN r.id = 'SUBWAY_2호선' AND p.circular = 1
+                       AND NOT EXISTS (SELECT 1 FROM meta WHERE `key` = 'line2_direction_fixed')
+                  THEN CASE p.direction WHEN '외선순환' THEN '내선순환' ELSE '외선순환' END
+                  ELSE p.direction END AS direction, p.circular
+           FROM pattern p JOIN route r ON r.id = p.route_id"""
+
 @Dao
 interface TransitDao {
     @Query(
@@ -30,16 +38,12 @@ interface TransitDao {
     suspend fun stopsInBox(minLat: Double, maxLat: Double, minLng: Double, maxLng: Double): List<NearbyStop>
 
     @Query(
-        """SELECT p.id AS pattern_id, r.id AS route_id, r.type, r.name AS route_name, r.detail,
-                  p.direction, p.circular
-           FROM pattern p JOIN route r ON r.id = p.route_id WHERE p.id IN (:ids)"""
+        PATTERN_QUERY + """ WHERE p.id IN (:ids)"""
     )
     suspend fun patterns(ids: List<Long>): List<PatternWithRoute>
 
     @Query(
-        """SELECT p.id AS pattern_id, r.id AS route_id, r.type, r.name AS route_name, r.detail,
-                  p.direction, p.circular
-           FROM pattern p JOIN route r ON r.id = p.route_id
+        PATTERN_QUERY + """
            WHERE r.name LIKE '%' || :q || '%'
            ORDER BY length(r.name), r.name, p.id LIMIT 60"""
     )

@@ -32,6 +32,7 @@ data class TripPlan(
 
     fun toJson(): String = JSONObject().apply {
         put("routeId", routeId); put("routeType", routeType); put("routeName", routeName)
+        put("line2DirectionFixed", true)
         put("direction", direction); put("destIndex", destIndex); put("startedAt", startedAt)
         put("stopsBefore", alarm.stopsBefore); put("mode", alarm.mode.name); put("durationMin", alarm.durationMin)
         put("stops", JSONArray().apply {
@@ -47,9 +48,15 @@ data class TripPlan(
                 val s = arr.getJSONObject(it)
                 TripStop(s.getString("n"), s.getDouble("a"), s.getDouble("o"), s.getInt("q"))
             }
+            val direction = o.getString("direction")
+            val legacyLoop = o.getString("routeId") == "SUBWAY_2호선" && !o.optBoolean("line2DirectionFixed")
             return TripPlan(
                 routeId = o.getString("routeId"), routeType = o.getString("routeType"),
-                routeName = o.getString("routeName"), direction = o.getString("direction"),
+                routeName = o.getString("routeName"), direction = when {
+                    legacyLoop && direction == "외선순환" -> "내선순환"
+                    legacyLoop && direction == "내선순환" -> "외선순환"
+                    else -> direction
+                },
                 stops = stops, destIndex = o.getInt("destIndex"),
                 alarm = AlarmConfig(o.getInt("stopsBefore"), AlarmMode.valueOf(o.getString("mode")), o.getInt("durationMin")),
                 startedAt = o.getLong("startedAt"),
@@ -101,6 +108,8 @@ object TripStore {
             .put("alarmDone", progress.alarmDone)
         progress.alarmStartedAt?.let { o.put("alarmStartedAt", it) }
         progress.vehicle?.let { o.put("vehicle", it) }
+        progress.vehicleAt?.let { o.put("vehicleAt", it) }
+        progress.updn?.let { o.put("updn", it) }
         progress.lastFixAt?.let { o.put("lastFixAt", it) }
         // 알람 발동 직후 프로세스가 죽어도 남도록 바로 기록합니다.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("progress", o.toString()).commit()
@@ -117,6 +126,8 @@ object TripStore {
                     alarmStartedAt = if (o.has("alarmStartedAt")) o.getLong("alarmStartedAt") else null,
                     alarmDone = o.optBoolean("alarmDone", o.getBoolean("alarmFired")),
                     vehicle = o.optString("vehicle").ifBlank { null },
+                    vehicleAt = o.optLong("vehicleAt").takeIf { it > 0 },
+                    updn = o.optString("updn").takeIf { it == "0" || it == "1" },
                     lastFixAt = if (o.has("lastFixAt")) o.getLong("lastFixAt") else null,
                 )
             }.getOrNull()
@@ -136,8 +147,17 @@ data class TripProgress(
     val alarmStartedAt: Long? = null,
     val alarmDone: Boolean = false,
     val vehicle: String? = null,
+    val vehicleAt: Long? = null,
+    val updn: String? = null,
     val lastFixAt: Long? = null,
 ) {
+    /** 새 발동과 복원을 한 번의 결정으로 처리합니다. */
+    fun playbackMs(restoring: Boolean, due: Boolean, now: Long, durationMs: Long): Long? = when {
+        !alarmFired && due -> durationMs
+        restoring -> alarmRemainingMs(now, durationMs)
+        else -> null
+    }
+
     /** 복원했을 때 알람을 이어서 울려야 하면 남은 시간(ms), 아니면 null */
     fun alarmRemainingMs(now: Long, durationMs: Long): Long? {
         if (!alarmFired || alarmDone) return null

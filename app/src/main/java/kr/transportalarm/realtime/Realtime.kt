@@ -19,7 +19,7 @@ import java.net.URLEncoder
  */
 interface RealtimeSource {
     /** 위치 목록을 한 번 받아 반영하고, 내가 탄 것으로 확정한 차량의 진행 위치(plan.stops 의 인덱스)를 돌려줍니다. */
-    suspend fun poll(ctx: RealtimeContext): Int?
+    suspend fun poll(current: () -> RealtimeContext): Int?
 
     /** 확정한 차량(버스 차량 ID, 열차 번호). 서비스가 다시 시작될 때 복원하려고 저장합니다. */
     var vehicle: String?
@@ -39,6 +39,7 @@ interface RealtimeSource {
  * @param lastPassed 지금까지 확인한 마지막 정류장
  * @param gpsFresh lastPassed 와 lat/lng 가 방금 GPS 로 확인한 값인지
  * @param sinceFixMs 마지막으로 GPS 로 확인한 뒤 지난 시간
+ * @param sinceVehicleMs 확정한 차량을 마지막으로 확인한 뒤 지난 시간
  */
 data class RealtimeContext(
     val lastPassed: Int,
@@ -46,7 +47,11 @@ data class RealtimeContext(
     val sinceFixMs: Long,
     val lat: Double? = null,
     val lng: Double? = null,
-)
+    val sinceVehicleMs: Long = 0,
+) {
+    fun maxAdvance(msPerStop: Long): Int =
+        maxOf(3, 1 + (sinceVehicleMs.coerceIn(0, 24 * 60 * 60_000L) / msPerStop).toInt())
+}
 
 private suspend fun httpGet(url: String): String = withContext(Dispatchers.IO) {
     val conn = URL(url).openConnection() as HttpURLConnection
@@ -66,9 +71,9 @@ private suspend fun httpGet(url: String): String = withContext(Dispatchers.IO) {
 class BusRealtime(private val plan: TripPlan, private val proxy: String) : RealtimeSource {
     override var vehicle: String? = null
 
-    private data class Bus(val vehId: String, val sectOrd: Int, val lat: Double, val lng: Double)
+    internal data class Bus(val vehId: String, val sectOrd: Int, val lat: Double, val lng: Double)
 
-    override suspend fun poll(ctx: RealtimeContext): Int? = runCatching {
+    override suspend fun poll(current: () -> RealtimeContext): Int? = runCatching {
         val body = httpGet("$proxy/bus/positions?routeId=${URLEncoder.encode(plan.routeId, "UTF-8")}")
         val items = JSONObject(body).optJSONObject("msgBody")?.optJSONArray("itemList") ?: return@runCatching null
         val buses = (0 until items.length()).map { items.getJSONObject(it) }.mapNotNull {
@@ -79,23 +84,40 @@ class BusRealtime(private val plan: TripPlan, private val proxy: String) : Realt
                 it.optString("gpsX").toDoubleOrNull() ?: return@mapNotNull null,
             )
         }
-        if (ctx.gpsFresh && ctx.lat != null && ctx.lng != null) {
-            pick(buses, ctx.lastPassed, ctx.lat, ctx.lng)
-                ?.takeIf { Geo.distanceM(ctx.lat, ctx.lng, it.lat, it.lng) < BUS_MATCH_M }
-                ?.let { vehicle = it.vehId }
-        }
-        val myBus = buses.firstOrNull { it.vehId == vehicle }
-            ?: if (vehicle == null) pick(buses, ctx.lastPassed, ctx.lat, ctx.lng)?.also { vehicle = it.vehId } else null
-        myBus ?: return@runCatching null
-        // sectOrd 는 노선 전체 순번 기준이므로, 이 방향 정류장 중 srcSeq 가 sectOrd 이하인 마지막 정류장으로 맞춥니다.
-        plan.stops.indexOfLast { it.srcSeq in 1..myBus.sectOrd }.takeIf { it >= 0 }
+        select(buses.filter { it.vehId.isNotBlank() }, current())
     }.getOrNull()
+
+    internal fun select(buses: List<Bus>, ctx: RealtimeContext): Int? {
+        val hasLocation = ctx.lat != null && ctx.lng != null
+        val bus = when {
+            ctx.gpsFresh -> pick(buses, ctx.lastPassed, ctx.lat, ctx.lng)
+            vehicle != null -> buses.firstOrNull { it.vehId == vehicle }
+            hasLocation -> pick(buses, ctx.lastPassed, ctx.lat, ctx.lng)
+            else -> buses.singleOrNull { it.sectOrd == plan.stops[ctx.lastPassed].srcSeq }
+        }
+        if (bus == null) {
+            if (ctx.gpsFresh) vehicle = null
+            return null
+        }
+        if (bus.sectOrd > plan.stops.last().srcSeq) {
+            vehicle = null
+            return null
+        }
+        val index = plan.stops.indexOfLast { it.srcSeq in 1..bus.sectOrd }
+        if (index < 0 || index - ctx.lastPassed !in -1..ctx.maxAdvance(30_000L)) {
+            vehicle = null
+            return null
+        }
+        vehicle = bus.vehId
+        return index
+    }
 
     private fun pick(buses: List<Bus>, lastPassed: Int, lat: Double?, lng: Double?): Bus? {
         val mySeq = plan.stops[lastPassed].srcSeq
         val near = buses.filter { it.sectOrd in (mySeq - 1)..(mySeq + 3) }
-        if (lat == null || lng == null) return near.minByOrNull { it.sectOrd - mySeq }
+        if (lat == null || lng == null) return null
         return near.minByOrNull { Geo.distanceM(lat, lng, it.lat, it.lng) }
+            ?.takeIf { Geo.distanceM(lat, lng, it.lat, it.lng) < BUS_MATCH_M }
     }
 
     companion object {
@@ -124,10 +146,10 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
     private data class Match(val hits: Set<Int>)
 
     override var vehicle: String? = null
+    internal var learnedUpdn: String? = null
     private var lastIndex: Int? = null
     private val gpsMatches = mutableMapOf<String, Match>()
     private val blind = mutableMapOf<String, Candidate>()
-    private var wasFresh = true
 
     /** 고른 방향 이름으로 정한 상하행(서울시 명세: 0 상행·내선, 1 하행·외선) */
     private val namedUpdn: String? = when {
@@ -136,7 +158,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
         else -> null
     }
 
-    override suspend fun poll(ctx: RealtimeContext): Int? = runCatching {
+    override suspend fun poll(current: () -> RealtimeContext): Int? = runCatching {
         val line = URLEncoder.encode(realtimeLineName(plan.routeName), "UTF-8")
         val body = httpGet("$proxy/subway/positions?line=$line")
         val arr = JSONObject(body).optJSONArray("realtimePositionList") ?: return@runCatching null
@@ -145,7 +167,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
                 normalize(it.optString("statnNm")), it.optString("updnLine"), normalize(it.optString("statnTnm")),
             )
         }
-        select(trains, ctx)
+        select(trains, current())
     }.getOrNull()
 
     private fun indexOf(station: String, from: Int) =
@@ -154,7 +176,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
     /** 종착역이 열차 위치보다 앞(내 진행 방향)에 있는 열차들의 상하행이 모두 같으면 그 값을 돌려줍니다. */
     private fun learnUpdn(trains: Map<String, Train>, from: Int): String? {
         val seen = trains.values.mapNotNull { tr ->
-            if (tr.terminal.isBlank()) return@mapNotNull null
+            if (tr.updn !in listOf("0", "1") || tr.terminal.isBlank()) return@mapNotNull null
             val idx = indexOf(tr.station, from) ?: return@mapNotNull null
             val t = indexOf(tr.terminal, idx + 1) ?: return@mapNotNull null
             tr.updn.takeIf { t > idx }
@@ -165,24 +187,29 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
     internal fun select(trains: Map<String, Train>, ctx: RealtimeContext): Int? {
         val lp = ctx.lastPassed
         // 2호선 순환은 펼친 목록에서 양방향 종착역이 모두 앞에 보이므로 방향 이름을 먼저 씁니다.
-        val expected = namedUpdn ?: learnUpdn(trains, lp - 1)
-        val usable = trains.filterValues { expected == null || it.updn == expected }
+        if (namedUpdn == null && learnedUpdn == null) learnedUpdn = learnUpdn(trains, lp - 1)
+        val expected = namedUpdn ?: learnedUpdn ?: return null
+        val usable = trains.filter { (no, tr) -> no.isNotBlank() && tr.updn == expected }
             .mapNotNull { (no, tr) -> indexOf(tr.station, lp - 1)?.let { no to it } }.toMap()
 
         // 확정한 열차 따라가기
         vehicle?.let { no ->
             val idx = usable[no]
-            val prev = lastIndex
-            when {
-                idx == null -> { vehicle = null; lastIndex = null } // 사라졌거나 방향이 다름
-                ctx.gpsFresh && idx - lp !in -1..1 -> { vehicle = null; lastIndex = null } // GPS 위치와 어긋남
-                prev != null && (idx < prev || idx - prev > MAX_STEP) -> return null // 순환선 되감김 등 이상한 값은 무시
-                else -> { lastIndex = idx; return idx }
+            // 복원 직후에는 저장된 진행 위치를 기준으로 검사합니다.
+            val prev = lastIndex ?: lp
+            if (idx != null && idx >= prev && idx - prev <= ctx.maxAdvance(MS_PER_STATION) &&
+                (!ctx.gpsFresh || idx - lp in -1..1)) {
+                lastIndex = idx
+                return idx
             }
+            vehicle = null
+            lastIndex = null
+            gpsMatches.clear()
+            blind.clear()
+            if (idx != null) return null
         }
 
         if (ctx.gpsFresh) {
-            wasFresh = true
             blind.clear()
             // 내 마지막 정류장과 같은 역에 있는 열차를 셉니다. 두 정거장 이상 벌어지면 다른 열차입니다.
             val next = mutableMapOf<String, Match>()
@@ -202,7 +229,7 @@ class SubwayRealtime(private val plan: TripPlan, private val proxy: String) : Re
         }
 
         // GPS 가 끊긴 상태: 시간상 갈 수 있는 범위 안의 열차만 후보로 둡니다.
-        if (wasFresh) { blind.clear(); wasFresh = false }
+        gpsMatches.clear()
         val reach = lp + 1 + (ctx.sinceFixMs / MS_PER_STATION).toInt()
         val next = mutableMapOf<String, Candidate>()
         usable.forEach { (no, idx) ->
