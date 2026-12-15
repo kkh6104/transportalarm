@@ -40,6 +40,10 @@ data class StartState(
     val searching: Boolean = false,
     val query: String = "",
     val searchResults: List<PatternWithRoute> = emptyList(),
+    val selectedRoute: PatternWithRoute? = null,
+    val paths: List<RoutePath>? = null,
+    val boarding: String = "",
+    val destination: String = "",
 )
 
 data class SetupState(
@@ -143,7 +147,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setSearching(on: Boolean) = _start.update { it.copy(searching = on, query = "", searchResults = emptyList()) }
 
     fun search(q: String) {
-        _start.update { it.copy(query = q) }
+        _start.update { it.copy(query = q, searchResults = emptyList()) }
         if (!hasData || q.isBlank()) { _start.update { it.copy(searchResults = emptyList()) }; return }
         viewModelScope.launch {
             val r = runCatching { dao.searchPatterns(q.trim()) }.getOrDefault(emptyList())
@@ -151,25 +155,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 후보에서 고른 경우: 가장 가까운 정류장을 탑승 정류장으로 */
-    fun choose(c: RouteCandidate) = openSetup(c.pattern, c.boardSeq)
+    fun selectRoute(route: PatternWithRoute) {
+        _start.update { it.copy(selectedRoute = route, paths = null, boarding = "", destination = "") }
+        viewModelScope.launch {
+            val paths = runCatching {
+                val patterns = dao.directions(route.routeId)
+                val stops = dao.stopsFor(patterns.map { it.patternId }).groupBy { it.patternId }
+                patterns.map { RoutePath(it, stops[it.patternId].orEmpty()) }
+            }.getOrDefault(emptyList())
+            _start.update { if (it.selectedRoute == route) it.copy(paths = paths) else it }
+        }
+    }
 
-    /** 검색으로 고른 경우: 현재 위치와 가장 가까운 정류장을 탑승 정류장으로(위치가 없으면 첫 정류장) */
-    fun choose(p: PatternWithRoute) = openSetup(p, null)
+    fun closeDirections() = _start.update { it.copy(selectedRoute = null, paths = null) }
+    fun setBoarding(name: String) = _start.update { it.copy(boarding = name) }
+    fun setDestination(name: String) = _start.update { it.copy(destination = name) }
 
-    private fun openSetup(p: PatternWithRoute, boardSeq: Int?) = viewModelScope.launch {
-        val all = dao.stops(p.patternId)
-        if (all.isEmpty()) return@launch
-        val loc = _start.value.location
-        val boardIdx = when {
-            boardSeq != null -> all.indexOfFirst { it.seq == boardSeq }
-            loc != null -> all.indices.minBy { Geo.distanceM(loc.latitude, loc.longitude, all[it].lat, all[it].lng) }
-            else -> 0
-        }.coerceAtLeast(0)
-        val ordered = if (p.circular == 1) all.drop(boardIdx) + all.take(boardIdx + 1) else all.drop(boardIdx)
+    fun choose(c: RouteCandidate) = viewModelScope.launch {
+        val path = RoutePath(c.pattern, dao.stops(c.pattern.patternId))
+        val index = path.stops.indexOfFirst { it.seq == c.boardSeq }
+        if (index >= 0) chooseBoarding(BoardingChoice(path, index, null, null))
+    }
+
+    fun chooseBoarding(choice: BoardingChoice) {
+        val ordered = choice.path.from(choice.index)
         _setup.value = SetupState(
-            pattern = p,
+            pattern = choice.path.pattern,
             stops = ordered.map { TripStop(it.name, it.lat, it.lng, it.srcSeq) },
+            destIndex = choice.destinationOffset,
             alarm = AlarmPrefs.load(getApplication()),
         )
     }

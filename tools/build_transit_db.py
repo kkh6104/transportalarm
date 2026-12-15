@@ -79,6 +79,14 @@ def fetch_json(url, cache_key, calls):
     """URL 을 받아 JSON 으로 돌려줍니다. 같은 요청은 캐시에서 읽습니다."""
     os.makedirs(CACHE, exist_ok=True)
     path = os.path.join(CACHE, hashlib.sha1(cache_key.encode()).hexdigest() + ".json")
+    if calls.get("cache_only"):
+        if not os.path.exists(path):
+            if cache_key.startswith("stations:"):
+                calls["missing"] += 1
+                return {"msgHeader": {"headerCd": "4"}}
+            raise SystemExit(f"필수 캐시가 없습니다: {cache_key}")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
     if os.path.exists(path) and time.time() - os.path.getmtime(path) < REFRESH_SECONDS:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -524,6 +532,7 @@ def main():
     ap.add_argument("--subway-coords", help="역명,호선,위도,경도 열이 있는 CSV (역사마스터 API 대신)")
     ap.add_argument("--max-calls", type=int, default=950, help="이번 실행에서 보낼 최대 API 호출 수")
     ap.add_argument("--refresh-days", type=float, default=20, help="이보다 오래된 캐시 응답은 다시 받음")
+    ap.add_argument("--cache-only", action="store_true", help="로컬 테스트용. 저장된 응답만 사용하고 정류장 캐시가 없는 버스는 제외")
     ap.add_argument("--cache-dir", help="API 응답 캐시 폴더 (기본 tools/.cache)")
     ap.add_argument("--out", help="만들 DB 경로 (기본 app/src/main/assets/databases/transit.db)")
     ap.add_argument("--manifest", help="버전 정보 JSON 을 쓸 경로")
@@ -538,6 +547,8 @@ def main():
     if a.out:
         OUT = os.path.abspath(a.out)
     REFRESH_SECONDS = a.refresh_days * 86400
+    if a.cache_only and (a.smoke or a.require_all or a.manifest):
+        ap.error("--cache-only 는 접속 점검이나 배포용 옵션과 함께 사용할 수 없습니다.")
     if a.smoke:
         sys.exit(smoke(a.data_go_kr_key, a.seoul_key))
 
@@ -546,17 +557,17 @@ def main():
     if a.require_all and not (a.data_go_kr_key and a.seoul_key):
         sys.exit("--require-all: DATA_GO_KR_KEY 와 SEOUL_DATA_KEY 가 모두 있어야 합니다.")
 
-    calls = {"left": a.max_calls}
+    calls = {"left": a.max_calls, "cache_only": a.cache_only, "missing": 0}
     routes, patterns, sources = [], [], []
     try:
         if not a.skip_bus:
-            if not a.data_go_kr_key:
+            if not a.data_go_kr_key and not a.cache_only:
                 sys.exit("DATA_GO_KR_KEY 가 없습니다. local.properties 에 넣거나 --skip-bus 를 쓰세요.")
-            r, p = collect_bus(a.data_go_kr_key, calls)
+            r, p = collect_bus(a.data_go_kr_key or "", calls)
             routes += r; patterns += p
             sources.append("서울특별시_노선정보조회(공공데이터포털)")
         if not a.skip_subway:
-            if not a.seoul_key:
+            if not a.seoul_key and not a.cache_only:
                 print("SEOUL_DATA_KEY 가 없어 지하철은 건너뜁니다.")
             else:
                 r, p = collect_subway(a.seoul_key, calls, a.subway_coords)
@@ -564,6 +575,10 @@ def main():
                 sources.append("서울교통공사 노선별 지하철역 정보, 서울시 역사마스터 정보(열린데이터광장)")
     except QuotaExceeded:
         sys.exit(2)
+    if a.cache_only:
+        print(f"로컬 캐시 사용 · 정류장 정보가 없어 제외한 버스 {calls['missing']}개")
+        if not a.skip_bus and not any(r[1] == "BUS" for r in routes):
+            sys.exit("사용할 수 있는 버스 캐시가 없습니다.")
     if not routes:
         sys.exit("받은 노선이 없습니다.")
     if a.require_all:

@@ -16,7 +16,8 @@ abstract class TransitDatabase : RoomDatabase() {
     companion object {
         const val ASSET = "databases/transit.db"
         /** 앱에 넣어 둔 DB 를 복사해 쓰는 파일 이름 */
-        const val BUNDLED_NAME = "transit.db"
+        // 같은 Room 스키마의 지하철 전용 복사본과 구분해 업데이트 설치 시에도 새 DB를 엽니다.
+        const val BUNDLED_NAME = "transit-bundled-v2.db"
 
         @Volatile private var instance: TransitDatabase? = null
 

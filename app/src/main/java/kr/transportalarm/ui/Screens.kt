@@ -1,6 +1,7 @@
 package kr.transportalarm.ui
 
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.DisposableEffect
@@ -123,7 +124,7 @@ fun StartScreen(
             Text("내리기 전에", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             TextButton(onClick = onLog) { Text("진단 로그") }
         }
-        ChecksCard(checks, onFix)
+        if (!state.searching) ChecksCard(checks, onFix)
 
         if (!state.hasData) {
             Text(
@@ -151,8 +152,8 @@ fun StartScreen(
                 placeholder = { Text("예: 146, 2호선") }, modifier = Modifier.fillMaxWidth(),
             )
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(state.searchResults, key = { it.patternId }) { p ->
-                    PatternRow(p.type, p.routeName, p.direction, p.detail) { onChoosePattern(p) }
+                items(state.searchResults.distinctBy { it.routeId }, key = { it.routeId }) { p ->
+                    PatternRow(p.type, p.routeName, "탑승 정류장과 방향 선택", p.detail) { onChoosePattern(p) }
                 }
             }
             return@Column
@@ -200,6 +201,71 @@ private fun PatternRow(type: String, name: String, direction: String, detail: St
     }
 }
 
+@Composable
+fun DirectionScreen(
+    state: StartState,
+    onBoarding: (String) -> Unit,
+    onDestination: (String) -> Unit,
+    onChoose: (BoardingChoice) -> Unit,
+    onBack: () -> Unit,
+) {
+    val route = state.selectedRoute ?: return
+    val paths = state.paths
+    val location = state.location?.let { it.latitude to it.longitude }
+    val choices = remember(paths, state.boarding, state.destination, location) {
+        boardingChoices(paths.orEmpty(), state.boarding, state.destination, location)
+    }
+    val list = rememberLazyListState()
+    LaunchedEffect(state.boarding, state.destination) { list.scrollToItem(0) }
+    Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 노선 검색") }
+            RouteBadge(route.type, route.routeName)
+        }
+        OutlinedTextField(
+            value = state.boarding, onValueChange = onBoarding, singleLine = true,
+            label = { Text("탑승 정류장") }, placeholder = { Text("현재 정류장이나 역 이름") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = state.destination, onValueChange = onDestination, singleLine = true,
+            label = { Text("하차 정류장 (선택)") }, placeholder = { Text("이곳을 지나는 방향만 보기") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(when {
+            paths == null -> "정류장을 불러오는 중입니다…"
+            paths.isEmpty() -> "노선을 불러오지 못했습니다. 노선 검색에서 다시 선택해 주세요."
+            choices.isEmpty() -> "이 순서로 가는 경로가 없습니다. 정류장 이름을 확인해 주세요."
+            location != null && state.boarding.isBlank() -> "가까운 순서입니다. 안내 방송의 다음 정류장과 비교하세요."
+            else -> "탑승할 곳과 다음 정류장이 맞는 카드를 선택하세요."
+        }, style = MaterialTheme.typography.bodySmall)
+        LazyColumn(Modifier.weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(choices, key = { "${it.path.pattern.patternId}-${it.board.seq}" }) { choice ->
+                val next = choice.following
+                val distance = choice.distance?.let {
+                    if (it < 1000) " · ${it.toInt()}m" else " · ${(it / 100).toInt() / 10.0}km"
+                }.orEmpty()
+                Card(Modifier.fillMaxWidth().clickable { onChoose(choice) }) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text("탑승  ${choice.board.name}$distance", style = MaterialTheme.typography.bodyMedium)
+                        Text("다음  ${next.first().name}", fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
+                        val via = next.drop(1).take(2).joinToString(" → ") { it.name }
+                        if (via.isNotEmpty()) Text("이후  $via", style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider()
+                        Text(choice.path.pattern.direction, style = MaterialTheme.typography.labelLarge)
+                        if (choice.multipleDestinations) Text("일치하는 하차 지점이 여러 곳입니다. 눌러서 선택하세요.",
+                            style = MaterialTheme.typography.bodySmall)
+                        choice.destinationOffset?.let {
+                            Text("하차  ${next[it - 1].name} · ${it}정거장 뒤", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ───────────────────────── 하차 알람 설정 ─────────────────────────
 
 @Composable
@@ -224,7 +290,8 @@ fun SetupScreen(
             Spacer(Modifier.width(8.dp))
             Text(state.pattern.direction, style = MaterialTheme.typography.titleMedium)
         }
-        Text("탑승: ${state.stops.first().name}", style = MaterialTheme.typography.bodySmall)
+        Text("탑승: ${state.stops.first().name}" + (state.stops.getOrNull(1)?.let { " → 다음 ${it.name}" } ?: ""),
+            style = MaterialTheme.typography.bodySmall)
 
         if (pickingDest) {
             Text("내릴 정류장을 고르세요", style = MaterialTheme.typography.titleMedium)

@@ -49,6 +49,9 @@ interface TransitDao {
     )
     suspend fun searchPatterns(q: String): List<PatternWithRoute>
 
+    @Query(PATTERN_QUERY + " WHERE r.id = :routeId ORDER BY p.id")
+    suspend fun directions(routeId: String): List<PatternWithRoute>
+
     @Query("SELECT * FROM pattern_stop WHERE pattern_id IN (:ids) ORDER BY pattern_id, seq")
     suspend fun stopsFor(ids: List<Long>): List<PatternStopEntity>
 

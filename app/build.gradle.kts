@@ -33,8 +33,8 @@ android {
         applicationId = "kr.transportalarm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.1.2"
         buildConfigField("String", "REALTIME_PROXY_URL", "\"${prop("REALTIME_PROXY_URL")}\"")
         // 매월 GitHub Actions 가 올리는 노선 데이터 위치(.github/workflows/update-transit-data.yml)
         buildConfigField(

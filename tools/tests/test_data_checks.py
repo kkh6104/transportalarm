@@ -12,6 +12,28 @@ import build_transit_db as b  # noqa: E402
 import compare_manifest as cm  # noqa: E402
 
 
+class CacheOnlyTest(unittest.TestCase):
+    def test_offline_cache_ignores_age_and_skips_missing_stations(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(b, "CACHE", directory):
+            calls = {"cache_only": True, "missing": 0, "left": 0}
+            key = "stations:123"
+            path = Path(directory) / (b.hashlib.sha1(key.encode()).hexdigest() + ".json")
+            path.write_text('{"msgBody": {"itemList": [1]}}', encoding="utf-8")
+            os.utime(path, (1, 1))
+            self.assertEqual([1], b.bus_items(b.fetch_json("", key, calls), "cached"))
+            self.assertEqual([], b.bus_items(b.fetch_json("", "stations:456", calls), "missing"))
+            self.assertEqual(1, calls["missing"])
+            with self.assertRaises(SystemExit):
+                b.fetch_json("", "routelist:1", calls)
+
+    def test_offline_data_cannot_be_published(self):
+        for flag in (["--require-all"], ["--manifest", "release.json"]):
+            with patch.object(sys, "argv", ["build", "--cache-only"] + flag), patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as error:
+                    b.main()
+                self.assertEqual(2, error.exception.code)
+
+
 def stops(n):
     return [{"id": str(i), "name": f"s{i}", "lat": 37.5, "lng": 127.0, "seq": i} for i in range(n)]
 

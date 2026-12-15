@@ -36,6 +36,7 @@ import kr.transportalarm.ui.DiagnosticDialog
 import kr.transportalarm.ui.Fix
 import kr.transportalarm.ui.MainViewModel
 import kr.transportalarm.ui.SetupScreen
+import kr.transportalarm.ui.DirectionScreen
 import kr.transportalarm.ui.StartScreen
 import kr.transportalarm.ui.TrackingScreen
 
@@ -119,6 +120,10 @@ class MainActivity : ComponentActivity() {
                     onBack = vm::closeSetup,
                 )
             }
+            start.selectedRoute != null -> {
+                BackHandler { vm.closeDirections() }
+                DirectionScreen(start, vm::setBoarding, vm::setDestination, vm::chooseBoarding, vm::closeDirections)
+            }
             else -> {
                 if (start.searching) BackHandler { vm.setSearching(false) }
                 StartScreen(
@@ -127,7 +132,7 @@ class MainActivity : ComponentActivity() {
                     checks = checks,
                     onFix = onFix,
                     onChoose = vm::choose,
-                    onChoosePattern = vm::choose,
+                    onChoosePattern = vm::selectRoute,
                     onSearchToggle = vm::setSearching,
                     onQuery = vm::search,
                     onRetryData = { vm.retryDataDownload() },
